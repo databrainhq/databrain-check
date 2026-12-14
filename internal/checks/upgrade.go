@@ -159,6 +159,12 @@ func AddPlatformChecks(s *report.Section, svcs []probe.Service, facts map[string
 	}
 	sort.Strings(versions)
 	switch {
+	case len(versions) > 1 && AllOn2(svcs):
+		// Already on 2.x, with different patch tags: there is no 2.0.0 upgrade to
+		// do, but the tags should still match.
+		s.Add(report.Check{ID: "platform.version", Title: "Databrain version", Status: report.Pass, Detail: strings.Join(versions, ", ") + ": already on 2.x"})
+		s.Add(report.Check{ID: "platform.tags", Title: "Databrain tags", Status: report.Warn, Detail: "services run different 2.x tags: " + strings.Join(versions, ", "),
+			Fix: "Move every Databrain service to the same 2.x tag."})
 	case len(versions) > 1:
 		s.Add(report.Check{ID: "platform.version", Title: "Databrain version", Status: report.Warn, Detail: "services run different tags: " + strings.Join(versions, ", "),
 			Fix: "Move every Databrain service to the same tag before the upgrade."})
@@ -200,6 +206,39 @@ func AddPlatformChecks(s *report.Section, svcs []probe.Service, facts map[string
 	}
 }
 
+// On2 is true when every serving Databrain service of one install runs a 2.x or
+// later tag. Init containers, Jobs and unknown images do not count. The runbook
+// uses the same rule, so the report and the runbook agree.
+func On2(svcs []probe.Service) bool {
+	n := 0
+	for _, s := range svcs {
+		if s.Component == "other" || s.Init || s.Kind == "job" {
+			continue
+		}
+		v, ok := ParseVer(s.Tag)
+		if !ok || v.Major < 2 {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
+// AllOn2 is On2 for every install (platform and group) in svcs.
+func AllOn2(svcs []probe.Service) bool {
+	byInstall := map[string][]probe.Service{}
+	for _, s := range svcs {
+		k := s.Platform + "\x00" + s.Group
+		byInstall[k] = append(byInstall[k], s)
+	}
+	for _, in := range byInstall {
+		if !On2(in) {
+			return false
+		}
+	}
+	return len(byInstall) > 0
+}
+
 // AppURLFrom returns the HOSTED_APP_URL found on the services, if any.
 func AppURLFrom(svcs []probe.Service) string {
 	for _, v := range svcs {
@@ -217,7 +256,7 @@ func AddUpgradeDBChecks(ctx context.Context, s *report.Section, c *db.Conn) {
 			Fix: "The Databrain app database must be Postgres or CockroachDB. Point --db-url at the app database, not a warehouse."})
 		return
 	}
-	_ = c.ReadOnly(ctx, func(q db.Querier) error {
+	err := c.ReadOnly(ctx, func(q db.Querier) error {
 		dbVersion(ctx, s, q, c)
 		pooler(s, c)
 		if c.Engine == db.Postgres {
@@ -316,6 +355,18 @@ func AddUpgradeDBChecks(ctx context.Context, s *report.Section, c *db.Conn) {
 		}
 		return nil
 	})
+	readOnlyFailed(s, err)
+}
+
+// readOnlyFailed records a read-only transaction that could not start, so the
+// report never reads as fully checked when no database check ran.
+func readOnlyFailed(s *report.Section, err error) {
+	if err == nil {
+		return
+	}
+	s.Add(report.Check{ID: "db.readonly", Title: "App database checks", Status: report.Skip,
+		Detail: "could not start a read-only transaction: " + err.Error(),
+		Fix:    "The database checks did not run. Check that the login can read this database and that it answers in time, then run the check again."})
 }
 
 func dbVersion(ctx context.Context, s *report.Section, q db.Querier, c *db.Conn) {

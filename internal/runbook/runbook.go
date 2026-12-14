@@ -18,6 +18,7 @@ import (
 
 	"github.com/databrainhq/databrain-check/internal/checks"
 	"github.com/databrainhq/databrain-check/internal/probe"
+	"github.com/databrainhq/databrain-check/internal/report"
 )
 
 // GuideURL is the online 2.0 upgrade guide the runbook follows.
@@ -193,6 +194,11 @@ func writeFixFirst(b *builder, r *rep) {
 				b.p("%s", line)
 			}
 		}
+	}
+	if c := r.find("db.readonly"); c != nil {
+		n++
+		b.p("- **Check: the database checks did not run.** The check reached the app database but could not start a read-only transaction (%s). "+
+			"Fix that and run `databrain-check upgrade` again, or run the guide's database checks by hand.", oneLine(c.Detail))
 	}
 	if c := r.find("db.skipped"); c != nil {
 		n++
@@ -736,21 +742,9 @@ func writeECS(b *builder, r *rep, in *install) {
 		"the autoscaling from `scaling-1.2-saved.json`, and only the rules in `schedules-1.2-enabled.txt` enabled again.\n")
 }
 
-// alreadyOn2 is true when every Databrain service runs a 2.x or later tag.
-func alreadyOn2(in *install) bool {
-	n := 0
-	for _, s := range in.Services {
-		if s.Component == "other" || s.Init || s.Kind == "job" {
-			continue
-		}
-		v, ok := checks.ParseVer(s.Tag)
-		if !ok || v.Major < 2 {
-			return false
-		}
-		n++
-	}
-	return n > 0
-}
+// alreadyOn2 is true when every Databrain service runs a 2.x or later tag. The
+// report's verdict uses the same rule (checks.On2).
+func alreadyOn2(in *install) bool { return checks.On2(in.Services) }
 
 // workloads returns one entry per workload (a workload can have more than one container).
 func workloads(in *install) []probe.Service {
@@ -1169,19 +1163,14 @@ func hasuraDB(in *install) (endpoint, name string) {
 // checkedDB is the host:port and database the check itself read.
 func checkedDB(r *rep) (endpoint, name string) { return dbOf(r.Options["database"]) }
 
+// dbOf is the host:port and database name of a URL, or "" for both when the URL
+// alone does not settle them (see report.DBEndpoint).
 func dbOf(raw string) (endpoint, name string) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	endpoint, name, ok := report.DBEndpoint(raw)
+	if !ok {
 		return "", ""
 	}
-	if q := u.Query(); q.Get("dbname") != "" || q.Get("database") != "" {
-		return "", ""
-	}
-	port := u.Port()
-	if port == "" {
-		port = map[bool]string{true: "26257", false: "5432"}[strings.Contains(u.Scheme, "cockroach")]
-	}
-	return strings.ToLower(u.Hostname()) + ":" + port, strings.Trim(u.Path, "/")
+	return endpoint, name
 }
 
 // sameDB tells if the report proves the check read Hasura's database: same name
