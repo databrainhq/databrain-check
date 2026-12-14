@@ -22,6 +22,7 @@ import (
 	"github.com/databrainhq/databrain-check/internal/probe"
 	"github.com/databrainhq/databrain-check/internal/redact"
 	"github.com/databrainhq/databrain-check/internal/report"
+	"github.com/databrainhq/databrain-check/internal/runbook"
 )
 
 // version is set at build time.
@@ -33,10 +34,13 @@ Usage:
   databrain-check install   [flags]   Can this machine (and database) run Databrain?
   databrain-check upgrade   [flags]   Is this Databrain install ready for 2.0?
   databrain-check prospect  [flags]   What does this warehouse look like to Databrain?
+  databrain-check runbook   report.json   Write the 2.0 upgrade runbook from a saved upgrade report
   databrain-check version
 
 It only reads. It changes nothing and sends nothing. It writes report.html and
 report.json into a new folder; read them, then share report.json if you want to.
+The upgrade mode also writes runbook.md: the 2.0 upgrade steps for this install,
+with its own names and counts filled in.
 
 Give a database without putting the password on the command line:
   export DATABRAIN_CHECK_DB_URL='postgres://user:pass@host:5432/db'
@@ -67,6 +71,18 @@ func main() {
 		return
 	case "help", "-h", "--help":
 		fmt.Print(usage)
+		return
+	case "runbook":
+		if len(os.Args) != 3 {
+			fmt.Fprintln(os.Stderr, "Usage: databrain-check runbook path/to/report.json\nWrites runbook.md beside the report.")
+			os.Exit(64)
+		}
+		rb, err := writeRunbook(os.Args[2], filepath.Join(filepath.Dir(os.Args[2]), "runbook.md"))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "could not write the runbook:", err)
+			os.Exit(65)
+		}
+		fmt.Println("Runbook:", abs(rb))
 		return
 	case "install", "upgrade", "prospect":
 	default:
@@ -148,7 +164,15 @@ func main() {
 		fmt.Fprintln(os.Stderr, "could not write the report:", err)
 		os.Exit(70)
 	}
-	fmt.Printf("\nReport: %s\n        %s\nRead it first. Then send report.json to your Databrain contact if you want to.\n", abs(hp), abs(jp))
+	fmt.Printf("\nReport: %s\n        %s\n", abs(hp), abs(jp))
+	if mode == "upgrade" {
+		if rb, err := writeRunbook(jp, filepath.Join(dir, "runbook.md")); err != nil {
+			fmt.Fprintln(os.Stderr, "could not write the runbook:", err)
+		} else {
+			fmt.Printf("Runbook: %s\n", abs(rb))
+		}
+	}
+	fmt.Println("Read it first. Then send report.json to your Databrain contact if you want to.")
 	if o.jsonOut {
 		b, _ := os.ReadFile(jp)
 		os.Stdout.Write(b)
@@ -196,6 +220,7 @@ func runUpgrade(ctx context.Context, r *report.Report, o opts, dbURL string) {
 		svcs = append(svcs, es...)
 	}
 	checks.AddPlatformChecks(r.Section("Databrain install"), svcs, facts)
+	addHelm(ctx, r.Section("Databrain install"), svcs)
 	net := r.Section("Network")
 	probe.CheckTargets(ctx, net, probe.UpgradeTargets)
 	app := o.appURL
@@ -265,6 +290,50 @@ func platform(ctx context.Context, o opts, r *report.Report) ([]probe.Service, m
 		}
 	}
 	return svcs, facts
+}
+
+// addHelm records the Helm releases in the namespaces that run Databrain, so the
+// runbook can name the release, chart and chart version.
+func addHelm(ctx context.Context, s *report.Section, svcs []probe.Service) {
+	seen := map[string]bool{}
+	var nss []string
+	for _, v := range svcs {
+		if v.Platform == "kubernetes" && !seen[v.Group] {
+			seen[v.Group] = true
+			nss = append(nss, v.Group)
+		}
+	}
+	if len(nss) == 0 {
+		return
+	}
+	sort.Strings(nss)
+	rels, err := probe.HelmReleases(ctx, nss)
+	switch {
+	case err != nil && len(rels) == 0:
+		s.Add(report.Check{ID: "platform.helm", Title: "Helm releases", Status: report.Skip, Detail: err.Error(),
+			Fix: "Without helm, or without read access to the release Secrets, the runbook leaves the release and chart for you to fill in."})
+	case len(rels) == 0:
+		s.Add(report.Check{ID: "platform.helm", Title: "Helm releases", Status: report.Info, Detail: "none: the workloads are not managed by Helm"})
+	default:
+		var names []string
+		for _, h := range rels {
+			names = append(names, fmt.Sprintf("%s/%s (%s %s)", h.Namespace, h.Name, h.Chart, h.ChartVersion))
+		}
+		s.Add(report.Check{ID: "platform.helm", Title: "Helm releases", Status: report.Info, Detail: strings.Join(names, ", "), Data: rels})
+	}
+}
+
+// writeRunbook turns a saved report.json into runbook.md and returns its path.
+func writeRunbook(reportPath, out string) (string, error) {
+	b, err := os.ReadFile(reportPath)
+	if err != nil {
+		return "", err
+	}
+	md, err := runbook.FromJSON(b)
+	if err != nil {
+		return "", err
+	}
+	return out, os.WriteFile(out, []byte(md), 0o600)
 }
 
 func cloudOf(ctx context.Context, o opts) probe.Cloud {
