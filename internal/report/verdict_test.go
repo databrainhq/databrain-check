@@ -40,6 +40,7 @@ func TestDecide(t *testing.T) {
 		{"upgrade two installs, one database check", "upgrade", []Check{twoInstalls, canUpgrade, dbOK}, Partial, "Not fully checked", 0},
 		{"upgrade ECS check did not finish", "upgrade", []Check{ecsServices, c("platform.ecs", Skip, "could not read these services"), canUpgrade, dbOK}, Partial, "Not fully checked", 1},
 		{"upgrade ECS check did not finish on 2.x", "upgrade", []Check{ecsServices, c("platform.ecs", Skip, "could not read these services"), c("platform.version", Pass, "2.0.1: already on 2.x"), dbOK}, Partial, "Not fully checked", 1},
+		{"upgrade Kubernetes check did not finish", "upgrade", []Check{services, c("platform.kubernetes", Skip, "forbidden: cannot list deployments"), canUpgrade, dbOK}, Partial, "Not fully checked", 1},
 		{"upgrade database answered no check", "upgrade", []Check{services, canUpgrade}, Partial, "Not fully checked", 0},
 		{"upgrade database transaction failed", "upgrade", []Check{services, canUpgrade, c("db.readonly", Skip, "context deadline exceeded")}, Partial, "Not fully checked", 1},
 		{"upgrade one database query skipped", "upgrade", []Check{services, canUpgrade, dbOK, c("db.vector", Skip, "permission denied")}, Partial, "Not fully checked", 1},

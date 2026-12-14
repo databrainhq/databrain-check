@@ -96,8 +96,17 @@ func Decide(r *Report) Verdict {
 		pv, hasVersion := byID["platform.version"]
 		found, hasFound := byID["platform.found"]
 		noServices := !hasFound || found.Data == nil
-		ecs, sawECS := byID["platform.ecs"]
-		ecsUnfinished := sawECS && ecs.Status == Skip
+		// A platform scan that did not finish (ECS or Kubernetes) may have missed services.
+		var scans []Check
+		var scanNames []string
+		for _, p := range []struct{ id, name string }{{"platform.ecs", "Amazon ECS"}, {"platform.kubernetes", "Kubernetes"}} {
+			if c, ok := byID[p.id]; ok && c.Status == Skip {
+				scans = append(scans, c)
+				scanNames = append(scanNames, p.name)
+			}
+		}
+		ecsUnfinished := len(scans) > 0
+		scanWhat := strings.Join(scanNames, " and ")
 		installs := installsOf(found)
 		already := hasVersion && pv.Status == Pass && strings.HasSuffix(pv.Detail, "already on 2.x")
 		var why, next []string
@@ -105,8 +114,8 @@ func Decide(r *Report) Verdict {
 			why = append(why, "no Databrain services were found from here")
 		}
 		if ecsUnfinished {
-			why = append(why, "the Amazon ECS check did not finish, so the list of services may be incomplete")
-			next = append(next, "Give the aws CLI the read access the ECS item says, then run the check again.")
+			why = append(why, "the "+scanWhat+" check did not finish, so the list of services may be incomplete")
+			next = append(next, "Give the read access the "+scanWhat+" item says, then run the check again.")
 		}
 		if len(installs) > 1 {
 			why = append(why, manyInstalls(installs, r.Options["database"], db))
@@ -124,18 +133,16 @@ func Decide(r *Report) Verdict {
 			v.Line = "This install already runs Databrain 2. There is no 2.0.0 upgrade to do."
 		case already:
 			v.Level, v.Title = Partial, "Not fully checked"
-			v.Items = append(v.Items, ecs)
-			v.Line = "The services found run Databrain 2, but the Amazon ECS check did not finish, so some services may not have been read. " +
-				"Give the aws CLI the read access the ECS item says, then run the check again."
+			v.Items = append(v.Items, scans...)
+			v.Line = "The services found run Databrain 2, but the " + scanWhat + " check did not finish, so some services may not have been read. " +
+				"Give the read access the " + scanWhat + " item says, then run the check again."
 		case len(fails) > 0:
 			v.Level, v.Title = Blocked, "Not ready"
 			v.Line = fmt.Sprintf("%s must be fixed before the upgrade to 2.0.0.", plural(len(fails), "blocker", "blockers"))
 			v.Items = append(v.Items, db.skipped...)
 		case len(why) > 0:
 			v.Level, v.Title = Partial, "Not fully checked"
-			if ecsUnfinished {
-				v.Items = append(v.Items, ecs)
-			}
+			v.Items = append(v.Items, scans...)
 			if len(next) == 0 {
 				next = []string{"Run the check again to finish."}
 			}
