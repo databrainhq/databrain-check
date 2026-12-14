@@ -537,9 +537,13 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		b.p("# save which CronJobs run today, so you resume only those (once per window: a retry keeps the first list)")
 		b.p("if [ ! -f cronjobs-active-1.2.txt ]; then\n  kubectl -n \"$NAMESPACE\" get cronjob %s -o custom-columns=NAME:.metadata.name,SUSPEND:.spec.suspend --no-headers > cronjobs.tmp \\\n"+
 			"    && awk '$2 != \"true\" {print $1}' cronjobs.tmp > cronjobs-active-1.2.txt\nfi", strings.Join(names, " "))
+		b.p("# suspend them only once the list is saved\nif [ -f cronjobs-active-1.2.txt ]; then")
 	}
 	for _, c := range crons {
-		b.p("kubectl -n \"$NAMESPACE\" patch cronjob %s -p '{\"spec\":{\"suspend\":true}}'", shq(c.Workload))
+		b.p("  kubectl -n \"$NAMESPACE\" patch cronjob %s -p '{\"spec\":{\"suspend\":true}}'", shq(c.Workload))
+	}
+	if len(crons) > 0 {
+		b.p("else\n  echo \"STOP: the CronJob list was not saved (see the error above). Fix it, then run this block again.\"\nfi")
 	}
 	b.p("kubectl -n \"$NAMESPACE\" get pods\n```\n")
 	b.p("Wait until every old Databrain pod is gone, terminating pods too. Keep the database pods running. Suspend any other Job or hook that can start old code.\n")
