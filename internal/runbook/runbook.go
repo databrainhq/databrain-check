@@ -536,7 +536,7 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		}
 		b.p("# save which CronJobs run today, so you resume only those (once per window: a retry keeps the first list)")
 		b.p("if [ ! -f cronjobs-active-1.2.txt ]; then\n  kubectl -n \"$NAMESPACE\" get cronjob %s -o custom-columns=NAME:.metadata.name,SUSPEND:.spec.suspend --no-headers > cronjobs.tmp \\\n"+
-			"    && awk '$2 != \"true\" {print $1}' cronjobs.tmp > cronjobs-active-1.2.txt\nfi", strings.Join(names, " "))
+			"    && awk '$2 != \"true\" {print $1}' cronjobs.tmp > cronjobs-active.tmp \\\n    && mv cronjobs-active.tmp cronjobs-active-1.2.txt   # the list appears only when complete\nfi", strings.Join(names, " "))
 		b.p("# suspend them only once the list is saved\nif [ -f cronjobs-active-1.2.txt ]; then")
 	}
 	for _, c := range crons {
@@ -1068,13 +1068,14 @@ rm -f cronjobs-active-1.2.txt
 
 // k8sRemoveHPA saves one autoscaler without its server fields (so it can be
 // created again), removes it and records its name. A retry never overwrites the
-// saved file with an empty one.
+// saved file with an empty one. The name is recorded before the delete, so a
+// delete that is interrupted after the server took it is still put back.
 const k8sRemoveHPA = `kubectl -n "$NAMESPACE" get hpa -o custom-columns='NAME:.metadata.name,TARGET:.spec.scaleTargetRef.kind,TARGET-NAME:.spec.scaleTargetRef.name,OWNER:.metadata.ownerReferences[*].kind'
 HPA=<name>   # once for each autoscaler to remove
 kubectl -n "$NAMESPACE" get hpa "$HPA" -o yaml > "hpa-$HPA.tmp" \
   && sed -e '/^  resourceVersion:/d' -e '/^  uid:/d' -e '/^  creationTimestamp:/d' -e '/^status:/,$d' "hpa-$HPA.tmp" > "hpa-removed-$HPA.yaml" \
-  && kubectl -n "$NAMESPACE" delete hpa "$HPA" \
-  && { grep -qxF "$HPA" hpa-removed-by-upgrade.txt || echo "$HPA" >> hpa-removed-by-upgrade.txt; }
+  && { grep -qxF "$HPA" hpa-removed-by-upgrade.txt || echo "$HPA" >> hpa-removed-by-upgrade.txt; } \
+  && kubectl -n "$NAMESPACE" delete hpa "$HPA"   # recorded first, so an interrupted delete is still put back
 `
 
 // k8sPauseKEDA pauses one ScaledObject and records it, unless it was paused already.
@@ -1083,8 +1084,8 @@ SO=<name>   # once for each ScaledObject to pause
 if [ "$(kubectl -n "$NAMESPACE" get scaledobject "$SO" -o jsonpath='{.metadata.annotations.autoscaling\.keda\.sh/paused}')" = true ]; then
   echo "$SO is paused already: leave it"   # paused before the window, or by an earlier try (then the record has it)
 else
-  kubectl -n "$NAMESPACE" annotate scaledobject "$SO" autoscaling.keda.sh/paused=true \
-    && { grep -qxF "$SO" keda-paused-by-upgrade.txt || echo "$SO" >> keda-paused-by-upgrade.txt; }
+  { grep -qxF "$SO" keda-paused-by-upgrade.txt || echo "$SO" >> keda-paused-by-upgrade.txt; } \
+    && kubectl -n "$NAMESPACE" annotate scaledobject "$SO" autoscaling.keda.sh/paused=true   # recorded first
 fi
 `
 
@@ -1218,12 +1219,13 @@ func hasuraDB(in *install) (endpoint, name string) {
 // checkedDB is the host:port and database the check itself read.
 func checkedDB(r *rep) (endpoint, name string) { return dbOf(r.Options["database"]) }
 
-// dbOf is the host:port and database name of a URL, or "" for both when the URL
-// alone does not settle them (see report.DBEndpoint).
+// dbOf is the host:port and database name of a URL. The host:port is "" when the
+// URL alone does not settle the server; the name is "" when it does not settle
+// the database (see report.DBEndpoint).
 func dbOf(raw string) (endpoint, name string) {
 	endpoint, name, ok := report.DBEndpoint(raw)
 	if !ok {
-		return "", ""
+		return "", name // the name can still show a mismatch
 	}
 	return endpoint, name
 }
@@ -1233,7 +1235,7 @@ func dbOf(raw string) (endpoint, name string) {
 func sameDB(in *install, r *rep) bool {
 	he, hn := hasuraDB(in)
 	ce, cn := checkedDB(r)
-	return hn != "" && hn == cn && he == ce
+	return hn != "" && he != "" && hn == cn && he == ce
 }
 
 // confirmDB asks the operator to check the backup target when the report cannot
@@ -1275,6 +1277,9 @@ func reportsNow(in *install) string {
 func ecsSchedules(in *install) string {
 	var fams []string
 	for _, s := range in.Services {
+		if !probe.IsDatabrainImage(s.Image) {
+			continue // only a family that runs a Databrain image is trusted without a look
+		}
 		if f := tdFamily(s.TaskDefinition); f != "" {
 			fams = append(fams, f)
 		}
@@ -1337,7 +1342,7 @@ aws scheduler list-schedules --region "$AWS_REGION" \
   --query "Schedules[?Target.Arn=='$CLUSTER_ARN'].[GroupName, Name]" --output text > schedules-on-cluster.tmp
 while read -r grp name <&3; do
   f="scheduler-1.2-$grp@$name.json"   # @ is not allowed in group or schedule names
-  awk -v g="$grp" -v n="$name" '$1 == g && $2 == n {found = 1} END {exit !found}' scheduler-1.2-enabled.txt && continue
+  awk -v g="$grp" -v n="$name" '($1 "") == (g "") && ($2 "") == (n "") {found = 1} END {exit !found}' scheduler-1.2-enabled.txt && continue
   out=$(aws scheduler get-schedule --region "$AWS_REGION" --group-name "$grp" --name "$name" \
     --query '[State, Target.EcsParameters.TaskDefinitionArn]' --output text)
   read -r state td <<< "$out"

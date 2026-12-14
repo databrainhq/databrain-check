@@ -284,23 +284,33 @@ func manyInstalls(ins []install, checked string, db dbState) string {
 // CockroachDB URL. ok is false when the URL alone does not settle them: no host,
 // several hosts, or a query setting that picks another server, port or database
 // (host, hostaddr, port, dbname, database, service, servicefile). The caller then
-// cannot prove two URLs reach the same database.
+// cannot prove two URLs reach the same database. name is still set when only the
+// server is unclear, so a different database name still shows.
 func DBEndpoint(raw string) (endpoint, name string, ok bool) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme == "" || u.Host == "" || strings.Contains(u.Host, ",") {
+	if err != nil || u.Scheme == "" {
 		return "", "", false
 	}
+	name = strings.Trim(u.Path, "/")
+	ok = u.Host != "" && !strings.Contains(u.Host, ",")
 	for k := range u.Query() {
 		switch strings.ToLower(k) {
-		case "host", "hostaddr", "port", "dbname", "database", "service", "servicefile":
-			return "", "", false
+		case "dbname", "database", "service", "servicefile":
+			name, ok = "", false // the name comes from elsewhere
+		case "host", "hostaddr", "port":
+			ok = false // the name still holds, the server does not
 		}
 	}
+	if !ok {
+		return "", name, false
+	}
+	// The check connects through pgx, which uses 5432 when the URL has no port,
+	// for cockroachdb:// URLs too (db.Open rewrites the scheme, not the port).
 	port := u.Port()
 	if port == "" {
-		port = map[bool]string{true: "26257", false: "5432"}[strings.Contains(strings.ToLower(u.Scheme), "cockroach")]
+		port = "5432"
 	}
-	return strings.ToLower(u.Hostname()) + ":" + port, strings.Trim(u.Path, "/"), true
+	return strings.ToLower(u.Hostname()) + ":" + port, name, true
 }
 
 func uniqStrings(in []string) []string {
