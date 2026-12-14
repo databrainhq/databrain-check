@@ -686,7 +686,7 @@ func writeECS(b *builder, r *rep, in *install) {
 	b.p("Go on only when it prints `SCHEDULES PAUSED`. If it prints `STOP`, do not go on: fix the error above it (often a missing `events:`, `scheduler:` or `ecs:DescribeTaskDefinition` permission) and run the block again. " +
 		"If it lists rules in `schedules-1.2-shared.txt`, those rules also start tasks of other applications, so disabling them pauses those too. Decide each with its owner: " +
 		"disable the whole rule (`aws events disable-rule --region \"$AWS_REGION\" --name <rule>`, then add its name to `schedules-1.2-enabled.txt`), " +
-		"or save its targets (`aws events list-targets-by-rule --region \"$AWS_REGION\" --rule <rule> > <rule>-targets-1.2-saved.json`) and remove only the Databrain target (`aws events remove-targets`), to put back from that file at the end. Then run the block again.\n")
+		"or, if the other application cannot pause, keep the rule on and talk to your Databrain contact before the window. Then run the block again.\n")
 	b.p("A schedule that starts tasks through the Scheduler universal target (`aws-sdk:ecs:runTask`) does not name the cluster, so the block cannot find it: pause it by hand and write it down.\n")
 	b.p("**Stop every service.** First save the IDs of the tasks running now, so you can prove each one stopped:\n")
 	b.p("```bash")
@@ -755,7 +755,7 @@ func writeECS(b *builder, r *rep, in *install) {
 	b.p("- EventBridge rules: point each rule in `schedules-1.2-enabled.txt` at its 2.0 task definition (`aws events put-targets`), then enable it:\n")
 	b.p("```bash\n%s```\n", ecsRulesBack)
 	b.p("- EventBridge Scheduler: each line of `scheduler-1.2-enabled.txt` names a saved schedule file. Copy each file to a `scheduler-2.0-*.json` file, set its `TaskDefinitionArn` to the 2.0 revision, " +
-		"and apply the copy: `aws scheduler update-schedule --region \"$AWS_REGION\" --cli-input-json file://scheduler-2.0-<group>-<name>.json`. Keep the saved 1.2 files for the way back.\n")
+		"and apply the copy: `aws scheduler update-schedule --region \"$AWS_REGION\" --cli-input-json 'file://scheduler-2.0-<group>@<name>.json'`. Keep the saved 1.2 files for the way back.\n")
 	b.p("Way back: the saved task definitions above, on restored databases (guide: Roll back), with the Hasura grace period from `hasura-grace-1.2-saved.txt` " +
 		"and the autoscaling from `scaling-1.2-saved.json`. Point the rules back at the 1.2 task definitions, then turn on again only what the records list, from the saved files as they are:\n")
 	b.p("```bash\n%s%s```\n", ecsRulesBack, ecsSchedulerBack)
@@ -1293,7 +1293,8 @@ func tdFamily(td string) string {
 
 const ecsSchedulesScript = `( set -eu -o pipefail
 FAMILIES=' @FAMILIES@ '   # task definition families of the Databrain services above
-IMAGES='databrain/|dbn-(app|express|hasura-cdb-migration|hasura-cdb|hasura|forecast|csv|mcp)'
+# a databrain/ path part, or a Databrain image name, as whole parts of the image reference
+IMAGES='(^|[[:space:]/])databrain/|(^|[[:space:]/])dbn-(app|express|hasura-cdb-migration|hasura-cdb|hasura|forecast|csv|mcp)(-[a-z0-9]+)*(:|@|[[:space:]]|$)'
 [ -f schedules-1.2-enabled.txt ] && [ -f scheduler-1.2-enabled.txt ] || { echo "Run the line that starts this window's records first." >&2; exit 1; }
 CLUSTER_ARN=$(aws ecs describe-clusters --region "$AWS_REGION" --clusters "$ECS_CLUSTER" --query 'clusters[0].clusterArn' --output text)
 case "$CLUSTER_ARN" in arn:*) ;; *) echo "cluster $ECS_CLUSTER not found in $AWS_REGION" >&2; exit 1 ;; esac
@@ -1311,13 +1312,14 @@ names=$(aws events list-rule-names-by-target --region "$AWS_REGION" --target-arn
 printf '%s\n' "$names" | tr '\t' '\n' | grep -v '^$' > rules-on-cluster.tmp || true
 while read -r rule <&3; do
   state=$(aws events describe-rule --region "$AWS_REGION" --name "$rule" --query State --output text)
+  [ "$state" = ENABLED ] || continue   # a rule that is off starts nothing (one this block disabled is in the record)
   aws events list-targets-by-rule --region "$AWS_REGION" --rule "$rule" \
     --query 'Targets[].[Arn, EcsParameters.TaskDefinitionArn]' --output text > targets.tmp
   mine=0 other=0
   while read -r arn td <&4; do
     if [ "$arn" = "$CLUSTER_ARN" ] && dbn "$td"; then mine=$((mine + 1)); else other=$((other + 1)); fi
   done 4< targets.tmp
-  [ "$mine" -gt 0 ] && [ "$state" = ENABLED ] || continue
+  [ "$mine" -gt 0 ] || continue
   grep -qxF "$rule" schedules-1.2-enabled.txt && continue
   if [ "$other" -gt 0 ]; then echo "$rule" >> schedules-1.2-shared.txt; else echo "$rule" >> schedules-1.2-enabled.txt; fi
 done 3< rules-on-cluster.tmp
@@ -1330,8 +1332,8 @@ done < schedules-1.2-enabled.txt
 aws scheduler list-schedules --region "$AWS_REGION" \
   --query "Schedules[?Target.Arn=='$CLUSTER_ARN'].[GroupName, Name]" --output text > schedules-on-cluster.tmp
 while read -r grp name <&3; do
-  f="scheduler-1.2-$grp-$name.json"
-  grep -q " $f\$" scheduler-1.2-enabled.txt && continue
+  f="scheduler-1.2-$grp@$name.json"   # @ is not allowed in group or schedule names
+  awk -v g="$grp" -v n="$name" '$1 == g && $2 == n {found = 1} END {exit !found}' scheduler-1.2-enabled.txt && continue
   out=$(aws scheduler get-schedule --region "$AWS_REGION" --group-name "$grp" --name "$name" \
     --query '[State, Target.EcsParameters.TaskDefinitionArn]' --output text)
   read -r state td <<< "$out"
@@ -1353,7 +1355,9 @@ if [ -s schedules-1.2-shared.txt ]; then
   echo "These enabled rules also start tasks of other applications. Decide each one (below), then run this block again:" >&2
   cat schedules-1.2-shared.txt >&2; exit 2
 fi
-) && echo "SCHEDULES PAUSED" || echo "STOP: the schedules are not all paused. Do not stop the services or go on: read the message above, fix it and run this block again."
+)
+# not "( ... ) && ...": bash ignores set -e inside a subshell on the left of && or ||
+if [ $? -eq 0 ]; then echo "SCHEDULES PAUSED"; else echo "STOP: the schedules are not all paused. Do not stop the services or go on: read the message above, fix it and run this block again."; fi
 `
 
 // ecsRulesBack enables again only the rules the stop step disabled.
