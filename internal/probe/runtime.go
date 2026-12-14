@@ -328,6 +328,7 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 					TaskDefinition       string
 					DesiredCount         int
 					EnableExecuteCommand bool
+					SchedulingStrategy   string
 				}
 				Failures []struct{ Arn, Reason string }
 			}
@@ -365,6 +366,9 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 					sv := newService("ecs", last(cl), s.ServiceName+"/"+c.Name, c.Image, s.DesiredCount, env)
 					exec := s.EnableExecuteCommand
 					sv.Workload, sv.Container, sv.TaskDefinition, sv.ExecEnabled = s.ServiceName, c.Name, s.TaskDefinition, &exec
+					if s.SchedulingStrategy == "DAEMON" {
+						sv.Kind = "daemon"
+					}
 					svcs = append(svcs, sv)
 				}
 			}

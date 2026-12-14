@@ -235,7 +235,7 @@ func group(svcs []probe.Service, helm []probe.HelmRelease, r *rep) []*install {
 		for _, s := range in.Services {
 			if s.Release != "" {
 				releases[s.Release] = true
-			} else if s.Platform == "kubernetes" {
+			} else if s.Platform == "kubernetes" && s.Kind != "job" {
 				plain = true
 			}
 		}
@@ -509,9 +509,10 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	if in.Cockroach {
 		next("Run the CockroachDB migration Job", "CockroachDB migration Job")
 		b.p("Copy `env` and `envFrom` from the serving Hasura%s: app database, metadata Postgres, admin and JWT secrets, action URLs.\n", ifName(firstOf(in, "hasura-cdb"), " `%s`"))
-		b.p("```yaml\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: databrain-migrate-20\n  namespace: %s\nspec:\n  parallelism: 1\n  completions: 1\n  backoffLimit: 0\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: migrate\n          image: %s\n          # Add your env and envFrom entries here.\n```\n",
+		b.p("```yaml\napiVersion: batch/v1\nkind: Job\nmetadata:\n  generateName: databrain-migrate-20-\n  namespace: %s\nspec:\n  parallelism: 1\n  completions: 1\n  backoffLimit: 0\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: migrate\n          image: %s\n          # Add your env and envFrom entries here.\n```\n",
 			ns, migrationImage(in))
-		b.p("```bash\nMIGRATION_JOB_FILE=databrain-migrate-20.yaml\nMIGRATION_JOB=databrain-migrate-20\nkubectl -n \"$NAMESPACE\" apply -f \"$MIGRATION_JOB_FILE\"\nkubectl -n \"$NAMESPACE\" wait --for=condition=complete job/\"$MIGRATION_JOB\" --timeout=60m\nkubectl -n \"$NAMESPACE\" logs job/\"$MIGRATION_JOB\"\n```\n")
+		b.p("Each `create` makes a new Job with a fresh name, so a second attempt never reads the first one's result.\n")
+		b.p("```bash\nMIGRATION_JOB=$(kubectl -n \"$NAMESPACE\" create -f databrain-migrate-20.yaml -o name)\nkubectl -n \"$NAMESPACE\" wait --for=condition=complete \"$MIGRATION_JOB\" --timeout=60m\nkubectl -n \"$NAMESPACE\" logs \"$MIGRATION_JOB\"\n```\n")
 		b.p("The Job must complete with `DBN_HASURA_READINESS` `ready` or `degraded`. If it fails, keep everything stopped and send the first `DBN-MIGRATE FAILED: <reason>` line to Databrain support.\n")
 	}
 	next("Start Hasura and read its readiness line", "Check Hasura before starting the backend")
@@ -548,7 +549,7 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		b.p("Rows named Other run a Databrain image the check does not know. Ask your Databrain contact which 2.0 image they take before the window.\n")
 	}
 	next("Check it yourself, then reopen", "7. Check it yourself and 8. Check your embed")
-	b.p("Check readiness, sign-in, a dashboard, an embed and an export. Put the 2.0 values in your Git repo or pipeline before you resume Argo CD or Flux. Then reopen traffic and resume scheduled reports.\n")
+	b.p("Check readiness, sign-in, a dashboard, an embed and an export. Put the 2.0 values in your Git repo or pipeline before you resume Argo CD or Flux, with `spec.suspend: false` again for the CronJobs listed in `cronjobs-active-1.2.txt`, or the controller suspends them again. Then reopen traffic and resume scheduled reports.\n")
 	if len(crons) > 0 {
 		b.p("Resume only the CronJobs that ran before the window, once their 2.0 image is in place:\n")
 		b.p("```bash\nwhile read -r cj; do\n  kubectl -n \"$NAMESPACE\" patch cronjob \"$cj\" -p '{\"spec\":{\"suspend\":false}}'\ndone < cronjobs-active-1.2.txt\n```\n")
@@ -593,7 +594,9 @@ func writeECS(b *builder, in *install) {
 	b.p("### In the window (the site is down)\n")
 	b.p("**Pause autoscaling first.** If a service uses Application Auto Scaling (`aws application-autoscaling describe-scalable-targets --region \"$AWS_REGION\" --service-namespace ecs`), suspend it so no policy or scheduled action starts old tasks:\n")
 	b.p("```bash\naws application-autoscaling register-scalable-target --region \"$AWS_REGION\" --service-namespace ecs \\\n  --resource-id \"service/$ECS_CLUSTER/<service>\" --scalable-dimension ecs:service:DesiredCount \\\n  --suspended-state DynamicScalingInSuspended=true,DynamicScalingOutSuspended=true,ScheduledScalingSuspended=true\n```\n")
-	b.p("Run it only for services that already have a scalable target. Resume them (the same command with `false`) after the checks at the end.\n")
+	b.p("Run it only for services that already have a scalable target. First save their current settings: " +
+		"`aws application-autoscaling describe-scalable-targets --region \"$AWS_REGION\" --service-namespace ecs > scaling-1.2-saved.json`. " +
+		"After the checks at the end, set each target's `SuspendedState` back to the saved values, not to `false`.\n")
 	b.p("**Stop every service** (guide: Stop all Databrain services):\n")
 	b.p("```bash")
 	for _, s := range workloads(in) {
@@ -695,7 +698,7 @@ func hasComponent(in *install, c string) bool { return firstOf(in, c) != nil }
 
 // serving reports whether a workload runs all the time (not a Job or CronJob).
 func serving(s probe.Service) bool {
-	return !s.Init && s.Kind != "cronjob" && s.Kind != "job" && s.Kind != "daemonset"
+	return !s.Init && s.Kind != "cronjob" && s.Kind != "job" && s.Kind != "daemonset" && s.Kind != "daemon"
 }
 
 // versionsOf lists the tags the serving workloads of one install run.
@@ -748,14 +751,20 @@ func servingOf(in *install, comps ...string) *probe.Service {
 func unsure(in *install, r *rep) []string {
 	var out []string
 	if in.Platform != "kubernetes" && in.Platform != "ecs" {
-		return nil
+		if h := servingOf(in, "hasura", "hasura-cdb"); h != nil {
+			eng := engineOf(r)
+			if (eng == "postgres" && h.Component == "hasura-cdb") || (eng == "cockroach" && h.Component == "hasura") {
+				out = append(out, fmt.Sprintf("The app database is %s, but Hasura (`%s`) runs the image for the other engine.", map[string]string{"postgres": "PostgreSQL", "cockroach": "CockroachDB"}[eng], h.Workload))
+			}
+		}
+		return out
 	}
 	if c := r.find("platform.ecs"); c != nil && in.Platform == "ecs" {
 		out = append(out, "The ECS check did not finish ("+oneLine(c.Detail)+"), so the list of services may be incomplete.")
 	}
 	var old, newer bool
 	for _, s := range in.Services {
-		if !serving(s) || s.Component == "other" {
+		if s.Init || s.Kind == "job" || s.Component == "other" {
 			continue
 		}
 		if v, ok := checks.ParseVer(s.Tag); ok && v.Major >= 2 {
@@ -786,7 +795,7 @@ func unsure(in *install, r *rep) []string {
 		if s.Component != "other" {
 			perWorkload[k][s.Component] = true
 		}
-		if s.Kind == "daemonset" {
+		if s.Kind == "daemonset" || s.Kind == "daemon" {
 			out = append(out, fmt.Sprintf("Databrain runs as a DaemonSet (`%s`), which cannot be scaled to 0.", s.Workload))
 		}
 	}
@@ -971,7 +980,11 @@ func composeFiles(in *install) []string {
 // dbNameFrom reads the database name from the address the check connected to.
 func dbNameFrom(r *rep) string {
 	if u, err := url.Parse(r.Options["database"]); err == nil {
-		if n := strings.Trim(u.Path, "/"); n != "" && !strings.ContainsAny(n, "/ ;'\"") {
+		n := strings.Trim(u.Path, "/")
+		if q := u.Query(); q.Get("dbname") != "" || q.Get("database") != "" {
+			n = "" // a query parameter picks the database: too easy to get wrong, leave it to the operator
+		}
+		if n != "" && !strings.ContainsAny(n, "/ ;'\"") {
 			return n
 		}
 	}
