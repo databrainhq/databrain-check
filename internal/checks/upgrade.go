@@ -250,7 +250,7 @@ func AddUpgradeDBChecks(ctx context.Context, s *report.Section, c *db.Conn) {
 				data = append(data, map[string]string{"companyId": x[0], "tokens": x[2]})
 			}
 			return report.Check{Status: blocker, Detail: fmt.Sprintf("%d groups of tokens share a name in the same company", len(r)), Data: data,
-				Fix: "Rename all but one token in each group (Part 4 of the guide). Names must be unique per company, ignoring case and spaces."}
+				Fix: "Rename all but one token in each group (see \"Before the window\" in the upgrade guide). Names must be unique per company, ignoring case and spaces."}
 		})
 		if c.Engine == db.Cockroach {
 			rows(ctx, s, q, "db.column_order", "Report and revision columns", QColumnOrder, func(r [][]string) report.Check {
@@ -278,7 +278,7 @@ func AddUpgradeDBChecks(ctx context.Context, s *report.Section, c *db.Conn) {
 					Fix: "Send this report to Databrain support before the upgrade."}
 			}
 			return report.Check{Status: report.Info, Detail: r[0][0]}
-		})
+		}, "schema_migrations", `SELECT 'not recorded in this database (Hasura can keep it in its metadata database)', 'false'`)
 		rows(ctx, s, q, "db.counts", "Size of your Databrain data", QCounts, func(r [][]string) report.Check {
 			if len(r) == 0 {
 				return report.Check{Status: report.Info}
