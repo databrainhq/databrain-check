@@ -510,12 +510,14 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 
 	b.p("### In the window (the site is down)\n")
 	next("Close traffic, pause automation and stop every Databrain workload", "5. Stop all Databrain services")
-	b.p("Pause Argo CD and Flux first. Save the autoscalers, then remove the ones that scale Databrain workloads, so none starts an old pod:\n")
-	b.p("```bash\nkubectl -n \"$NAMESPACE\" get hpa -o yaml > hpa-1.2-saved.yaml\nkubectl -n \"$NAMESPACE\" get hpa   # delete each one whose target is a Databrain workload\n```\n")
-	b.p("If you use KEDA, do not delete its `keda-hpa-*` autoscalers. Pause each ScaledObject that scales a Databrain workload and is not paused yet, and write down which ones you paused, so you unpause only those later:\n")
-	b.p("```bash\nkubectl -n \"$NAMESPACE\" get scaledobject -o yaml > scaledobjects-1.2-saved.yaml\n" +
-		"SO=<name>   # once for each ScaledObject to pause\n" +
-		"kubectl -n \"$NAMESPACE\" annotate scaledobject \"$SO\" autoscaling.keda.sh/paused=true && echo \"$SO\" >> keda-paused-by-upgrade.txt\n```\n")
+	b.p("Pause Argo CD and Flux first. Then start this window's records. Run this block once per window, before you remove or pause anything. " +
+		"On a retry in the same window, skip it: the first try's records must stay, or the end of the window cannot put back what the first try changed.\n")
+	b.p("```bash\n%s```\n", k8sWindowRecords)
+	b.p("Remove the autoscalers that scale Databrain workloads, so none starts an old pod. Remove only the ones whose target is a Databrain workload above and whose owner is not `ScaledObject` " +
+		"(KEDA owns those `keda-hpa-*` autoscalers: pause the ScaledObject instead, below). Each one is saved to its own file first, and only the ones you remove are put back later:\n")
+	b.p("```bash\n%s```\n", k8sRemoveHPA)
+	b.p("If you use KEDA, pause each ScaledObject that scales a Databrain workload. The record gets only the ones this window pauses, so one that was paused before stays paused:\n")
+	b.p("```bash\n%s```\n", k8sPauseKEDA)
 	b.p("Then:\n")
 	b.p("```bash")
 	var crons []probe.Service
@@ -532,8 +534,9 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		for _, c := range crons {
 			names = append(names, shq(c.Workload))
 		}
-		b.p("# save which CronJobs run today, so you resume only those")
-		b.p("kubectl -n \"$NAMESPACE\" get cronjob %s -o custom-columns=NAME:.metadata.name,SUSPEND:.spec.suspend --no-headers \\\n  | awk '$2 != \"true\" {print $1}' > cronjobs-active-1.2.txt", strings.Join(names, " "))
+		b.p("# save which CronJobs run today, so you resume only those (once per window: a retry keeps the first list)")
+		b.p("if [ ! -f cronjobs-active-1.2.txt ]; then\n  kubectl -n \"$NAMESPACE\" get cronjob %s -o custom-columns=NAME:.metadata.name,SUSPEND:.spec.suspend --no-headers > cronjobs.tmp \\\n"+
+			"    && awk '$2 != \"true\" {print $1}' cronjobs.tmp > cronjobs-active-1.2.txt\nfi", strings.Join(names, " "))
 	}
 	for _, c := range crons {
 		b.p("kubectl -n \"$NAMESPACE\" patch cronjob %s -p '{\"spec\":{\"suspend\":true}}'", shq(c.Workload))
@@ -1052,10 +1055,42 @@ func migrationLike(in *install) probe.Service {
 	return probe.Service{Component: "other"}
 }
 
-// k8sAutoscalersBack puts back the autoscalers the stop step removed or paused,
-// on success and on the way back. It unpauses only the ScaledObjects the
-// upgrade paused, so one that was paused before stays paused.
-const k8sAutoscalersBack = "```bash\nkubectl -n \"$NAMESPACE\" apply -f hpa-1.2-saved.yaml\n" +
+// k8sWindowRecords starts the records of one window. It also forgets the CronJob
+// list of an earlier window, so the stop step saves today's list.
+const k8sWindowRecords = `: > hpa-removed-by-upgrade.txt
+: > keda-paused-by-upgrade.txt
+rm -f cronjobs-active-1.2.txt
+`
+
+// k8sRemoveHPA saves one autoscaler without its server fields (so it can be
+// created again), removes it and records its name. A retry never overwrites the
+// saved file with an empty one.
+const k8sRemoveHPA = `kubectl -n "$NAMESPACE" get hpa -o custom-columns='NAME:.metadata.name,TARGET:.spec.scaleTargetRef.kind,TARGET-NAME:.spec.scaleTargetRef.name,OWNER:.metadata.ownerReferences[*].kind'
+HPA=<name>   # once for each autoscaler to remove
+kubectl -n "$NAMESPACE" get hpa "$HPA" -o yaml > "hpa-$HPA.tmp" \
+  && sed -e '/^  resourceVersion:/d' -e '/^  uid:/d' -e '/^  creationTimestamp:/d' -e '/^status:/,$d' "hpa-$HPA.tmp" > "hpa-removed-$HPA.yaml" \
+  && kubectl -n "$NAMESPACE" delete hpa "$HPA" \
+  && { grep -qxF "$HPA" hpa-removed-by-upgrade.txt || echo "$HPA" >> hpa-removed-by-upgrade.txt; }
+`
+
+// k8sPauseKEDA pauses one ScaledObject and records it, unless it was paused already.
+const k8sPauseKEDA = `kubectl -n "$NAMESPACE" get scaledobject -o yaml > scaledobjects-1.2-saved.yaml
+SO=<name>   # once for each ScaledObject to pause
+if [ "$(kubectl -n "$NAMESPACE" get scaledobject "$SO" -o jsonpath='{.metadata.annotations.autoscaling\.keda\.sh/paused}')" = true ]; then
+  echo "$SO is paused already: leave it"   # paused before the window, or by an earlier try (then the record has it)
+else
+  kubectl -n "$NAMESPACE" annotate scaledobject "$SO" autoscaling.keda.sh/paused=true \
+    && { grep -qxF "$SO" keda-paused-by-upgrade.txt || echo "$SO" >> keda-paused-by-upgrade.txt; }
+fi
+`
+
+// k8sAutoscalersBack puts back only the autoscalers this window removed or
+// paused, on success and on the way back. An autoscaler that exists again (the
+// chart made it) is kept as it is.
+const k8sAutoscalersBack = "```bash\n" +
+	"[ -f hpa-removed-by-upgrade.txt ] && while read -r h; do\n" +
+	"  kubectl -n \"$NAMESPACE\" create -f \"hpa-removed-$h.yaml\" || echo \"$h: not created (see above); if it exists already, it is kept as it is\"\n" +
+	"done < hpa-removed-by-upgrade.txt\n" +
 	"[ -f keda-paused-by-upgrade.txt ] && while read -r so; do\n" +
 	"  kubectl -n \"$NAMESPACE\" annotate scaledobject \"$so\" autoscaling.keda.sh/paused-\n" +
 	"done < keda-paused-by-upgrade.txt\n```\n"
