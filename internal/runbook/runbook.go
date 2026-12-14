@@ -18,6 +18,7 @@ import (
 
 	"github.com/databrainhq/databrain-check/internal/checks"
 	"github.com/databrainhq/databrain-check/internal/probe"
+	"github.com/databrainhq/databrain-check/internal/report"
 )
 
 // GuideURL is the online 2.0 upgrade guide the runbook follows.
@@ -193,6 +194,11 @@ func writeFixFirst(b *builder, r *rep) {
 				b.p("%s", line)
 			}
 		}
+	}
+	if c := r.find("db.readonly"); c != nil {
+		n++
+		b.p("- **Check: the database checks did not run.** The check reached the app database but could not start a read-only transaction (%s). "+
+			"Fix that and run `databrain-check upgrade` again, or run the guide's database checks by hand.", oneLine(c.Detail))
 	}
 	if c := r.find("db.skipped"); c != nil {
 		n++
@@ -504,12 +510,14 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 
 	b.p("### In the window (the site is down)\n")
 	next("Close traffic, pause automation and stop every Databrain workload", "5. Stop all Databrain services")
-	b.p("Pause Argo CD and Flux first. Save the autoscalers, then remove the ones that scale Databrain workloads, so none starts an old pod:\n")
-	b.p("```bash\nkubectl -n \"$NAMESPACE\" get hpa -o yaml > hpa-1.2-saved.yaml\nkubectl -n \"$NAMESPACE\" get hpa   # delete each one whose target is a Databrain workload\n```\n")
-	b.p("If you use KEDA, do not delete its `keda-hpa-*` autoscalers. Pause each ScaledObject that scales a Databrain workload and is not paused yet, and write down which ones you paused, so you unpause only those later:\n")
-	b.p("```bash\nkubectl -n \"$NAMESPACE\" get scaledobject -o yaml > scaledobjects-1.2-saved.yaml\n" +
-		"SO=<name>   # once for each ScaledObject to pause\n" +
-		"kubectl -n \"$NAMESPACE\" annotate scaledobject \"$SO\" autoscaling.keda.sh/paused=true && echo \"$SO\" >> keda-paused-by-upgrade.txt\n```\n")
+	b.p("Pause Argo CD and Flux first. Then start this window's records. Run this block once per window, before you remove or pause anything. " +
+		"On a retry in the same window, skip it: the first try's records must stay, or the end of the window cannot put back what the first try changed.\n")
+	b.p("```bash\n%s```\n", k8sWindowRecords)
+	b.p("Remove the autoscalers that scale Databrain workloads, so none starts an old pod. Remove only the ones whose target is a Databrain workload above and whose owner is not `ScaledObject` " +
+		"(KEDA owns those `keda-hpa-*` autoscalers: pause the ScaledObject instead, below). Each one is saved to its own file first, and only the ones you remove are put back later:\n")
+	b.p("```bash\n%s```\n", k8sRemoveHPA)
+	b.p("If you use KEDA, pause each ScaledObject that scales a Databrain workload. The record gets only the ones this window pauses, so one that was paused before stays paused:\n")
+	b.p("```bash\n%s```\n", k8sPauseKEDA)
 	b.p("Then:\n")
 	b.p("```bash")
 	var crons []probe.Service
@@ -526,11 +534,16 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		for _, c := range crons {
 			names = append(names, shq(c.Workload))
 		}
-		b.p("# save which CronJobs run today, so you resume only those")
-		b.p("kubectl -n \"$NAMESPACE\" get cronjob %s -o custom-columns=NAME:.metadata.name,SUSPEND:.spec.suspend --no-headers \\\n  | awk '$2 != \"true\" {print $1}' > cronjobs-active-1.2.txt", strings.Join(names, " "))
+		b.p("# save which CronJobs run today, so you resume only those (once per window: a retry keeps the first list)")
+		b.p("if [ ! -f cronjobs-active-1.2.txt ]; then\n  kubectl -n \"$NAMESPACE\" get cronjob %s -o custom-columns=NAME:.metadata.name,SUSPEND:.spec.suspend --no-headers > cronjobs.tmp \\\n"+
+			"    && awk '$2 != \"true\" {print $1}' cronjobs.tmp > cronjobs-active.tmp \\\n    && mv cronjobs-active.tmp cronjobs-active-1.2.txt   # the list appears only when complete\nfi", strings.Join(names, " "))
+		b.p("# suspend them only once the list is saved\nif [ -f cronjobs-active-1.2.txt ]; then")
 	}
 	for _, c := range crons {
-		b.p("kubectl -n \"$NAMESPACE\" patch cronjob %s -p '{\"spec\":{\"suspend\":true}}'", shq(c.Workload))
+		b.p("  kubectl -n \"$NAMESPACE\" patch cronjob %s -p '{\"spec\":{\"suspend\":true}}'", shq(c.Workload))
+	}
+	if len(crons) > 0 {
+		b.p("else\n  echo \"STOP: the CronJob list was not saved (see the error above). Fix it, then run this block again.\"\nfi")
 	}
 	b.p("kubectl -n \"$NAMESPACE\" get pods\n```\n")
 	b.p("Wait until every old Databrain pod is gone, terminating pods too. Keep the database pods running. Suspend any other Job or hook that can start old code.\n")
@@ -660,14 +673,25 @@ func writeECS(b *builder, r *rep, in *install) {
 		b.p("**3. Turn on ECS Exec for `%s`.** The check found it off, and step 6 (held data updates) needs it. Give the Hasura task role Session Manager permissions.\n", hasura.Workload)
 	}
 	b.p("### In the window (the site is down)\n")
+	b.p("Keep this window's files in their own folder, and run every command below from it:\n")
+	b.p("```bash\nmkdir -p \"dbn-upgrade-$ECS_CLUSTER\" && cd \"dbn-upgrade-$ECS_CLUSTER\"\n```\n")
 	b.p("**Pause autoscaling first.** If a service uses Application Auto Scaling (`aws application-autoscaling describe-scalable-targets --region \"$AWS_REGION\" --service-namespace ecs`), suspend it so no policy or scheduled action starts old tasks:\n")
 	b.p("```bash\naws application-autoscaling register-scalable-target --region \"$AWS_REGION\" --service-namespace ecs \\\n  --resource-id \"service/$ECS_CLUSTER/<service>\" --scalable-dimension ecs:service:DesiredCount \\\n  --suspended-state DynamicScalingInSuspended=true,DynamicScalingOutSuspended=true,ScheduledScalingSuspended=true\n```\n")
 	b.p("Run it only for services that already have a scalable target. First save their current settings: " +
 		"`aws application-autoscaling describe-scalable-targets --region \"$AWS_REGION\" --service-namespace ecs > scaling-1.2-saved.json`. " +
 		"After the checks at the end, set each target's `SuspendedState` back to the saved values, not to `false`.\n")
-	b.p("**Pause the schedules that start Databrain tasks** (guide: Stop all Databrain services). A schedule that is idle now can start a 1.2.x task during the migration. Save each one's state and disable the enabled ones:\n")
-	b.p("```bash\n%s```\n", ecsSchedules)
-	b.p("If you use EventBridge Scheduler (`aws scheduler list-schedules`), pause each schedule whose target is `$CLUSTER_ARN` in the console, and note it in `schedules-1.2-enabled.txt`.\n")
+	b.p("**Pause the schedules that start Databrain tasks** (guide: Stop all Databrain services). A schedule that is idle now can start a 1.2.x task during the migration. " +
+		"First start this window's schedule records. Run this line once per window, before the block below. On a retry in the same window, skip it: the first try's records must stay.\n")
+	b.p("```bash\n: > schedules-1.2-enabled.txt; : > scheduler-1.2-enabled.txt\n```\n")
+	b.p("Then run this block. It finds the EventBridge rules and EventBridge Scheduler schedules that start a Databrain task definition in this cluster " +
+		"(one of the families of the services above, or one that runs a Databrain image), records the enabled ones, disables them, and checks that they are disabled. " +
+		"Rules and schedules that start other applications' tasks are not changed.\n")
+	b.p("```bash\n%s```\n", ecsSchedules(in))
+	b.p("Go on only when it prints `SCHEDULES PAUSED`. If it prints `STOP`, do not go on: fix the error above it (often a missing `events:`, `scheduler:` or `ecs:DescribeTaskDefinition` permission) and run the block again. " +
+		"If it lists rules in `schedules-1.2-shared.txt`, those rules also start tasks of other applications, so disabling them pauses those too. Decide each with its owner: " +
+		"disable the whole rule (`aws events disable-rule --region \"$AWS_REGION\" --name <rule>`, then add its name to `schedules-1.2-enabled.txt`), " +
+		"or, if the other application cannot pause, keep the rule on and talk to your Databrain contact before the window. Then run the block again.\n")
+	b.p("A schedule that starts tasks through the Scheduler universal target (`aws-sdk:ecs:runTask`) does not name the cluster, so the block cannot find it: pause it by hand and write it down.\n")
 	b.p("**Stop every service.** First save the IDs of the tasks running now, so you can prove each one stopped:\n")
 	b.p("```bash")
 	var names []string
@@ -731,26 +755,21 @@ func writeECS(b *builder, r *rep, in *install) {
 	}
 	b.p("Then check it yourself and the embed (guide steps 7 and 8), put the 2.0 task definitions in your Terraform or pipeline, and reopen traffic. " +
 		"Then move the backend (and workers) to the revision with today's `IS_ENABLE_SCHEDULE_REPORT` value, and set the autoscaling back from `scaling-1.2-saved.json`. " +
-		"Point each rule in `schedules-1.2-enabled.txt` at its 2.0 task definition, then enable it again (`aws events enable-rule --name <rule>`). " +
-		"Way back: the saved task definitions above, on restored databases (guide: Roll back), with the Hasura grace period from `hasura-grace-1.2-saved.txt`, " +
-		"the autoscaling from `scaling-1.2-saved.json`, and only the rules in `schedules-1.2-enabled.txt` enabled again.\n")
+		"Then turn the schedules back on, pointed at 2.0. Turn on only what the records list: a rule or schedule that was off before the window stays off.\n")
+	b.p("- EventBridge rules: point each rule in `schedules-1.2-enabled.txt` at its 2.0 task definition (`aws events put-targets`), then enable it:\n")
+	b.p("```bash\n%s```\n", ecsRulesBack)
+	b.p("- EventBridge Scheduler: each line of `scheduler-1.2-enabled.txt` names a saved schedule file. Copy each file to a `scheduler-2.0-*.json` file, set its `TaskDefinitionArn` to the 2.0 revision, " +
+		"and apply the copy: `aws scheduler update-schedule --region \"$AWS_REGION\" --cli-input-json 'file://scheduler-2.0-<group>@<name>.json'`. Keep the saved 1.2 files for the way back.\n")
+	b.p("Way back: the saved task definitions above, on restored databases (guide: Roll back), with the Hasura grace period from `hasura-grace-1.2-saved.txt` " +
+		"and the autoscaling from `scaling-1.2-saved.json`. Point each rule back at its 1.2 targets from `rule-1.2-targets-<rule>.json` " +
+		"(`aws events put-targets --region \"$AWS_REGION\" --rule <rule> --cli-input-json file://rule-1.2-targets-<rule>.json`), " +
+		"then turn on again only what the records list, from the saved files as they are:\n")
+	b.p("```bash\n%s%s```\n", ecsRulesBack, ecsSchedulerBack)
 }
 
-// alreadyOn2 is true when every Databrain service runs a 2.x or later tag.
-func alreadyOn2(in *install) bool {
-	n := 0
-	for _, s := range in.Services {
-		if s.Component == "other" || s.Init || s.Kind == "job" {
-			continue
-		}
-		v, ok := checks.ParseVer(s.Tag)
-		if !ok || v.Major < 2 {
-			return false
-		}
-		n++
-	}
-	return n > 0
-}
+// alreadyOn2 is true when every Databrain service runs a 2.x or later tag. The
+// report's verdict uses the same rule (checks.On2).
+func alreadyOn2(in *install) bool { return checks.On2(in.Services) }
 
 // workloads returns one entry per workload (a workload can have more than one container).
 func workloads(in *install) []probe.Service {
@@ -1042,10 +1061,45 @@ func migrationLike(in *install) probe.Service {
 	return probe.Service{Component: "other"}
 }
 
-// k8sAutoscalersBack puts back the autoscalers the stop step removed or paused,
-// on success and on the way back. It unpauses only the ScaledObjects the
-// upgrade paused, so one that was paused before stays paused.
-const k8sAutoscalersBack = "```bash\nkubectl -n \"$NAMESPACE\" apply -f hpa-1.2-saved.yaml\n" +
+// k8sWindowRecords starts the records of one window. It also forgets the CronJob
+// list of an earlier window, so the stop step saves today's list.
+const k8sWindowRecords = `: > hpa-removed-by-upgrade.txt
+: > keda-paused-by-upgrade.txt
+rm -f cronjobs-active-1.2.txt
+`
+
+// k8sRemoveHPA saves one autoscaler without its server fields (so it can be
+// created again), removes it and records its name. A retry never overwrites the
+// saved file with an empty one. The name is recorded before the delete, so a
+// delete that is interrupted after the server took it is still put back.
+const k8sRemoveHPA = `kubectl -n "$NAMESPACE" get hpa -o custom-columns='NAME:.metadata.name,TARGET:.spec.scaleTargetRef.kind,TARGET-NAME:.spec.scaleTargetRef.name,OWNER:.metadata.ownerReferences[*].kind'
+HPA=<name>   # once for each autoscaler to remove
+kubectl -n "$NAMESPACE" get hpa "$HPA" -o yaml > "hpa-$HPA.tmp" \
+  && sed -e '/^  resourceVersion:/d' -e '/^  uid:/d' -e '/^  creationTimestamp:/d' -e '/^status:/,$d' "hpa-$HPA.tmp" > "hpa-removed-$HPA.yaml" \
+  && { grep -qxF "$HPA" hpa-removed-by-upgrade.txt || echo "$HPA" >> hpa-removed-by-upgrade.txt; } \
+  && kubectl -n "$NAMESPACE" delete hpa "$HPA"   # recorded first, so an interrupted delete is still put back
+`
+
+// k8sPauseKEDA pauses one ScaledObject and records it, unless it was paused already.
+const k8sPauseKEDA = `kubectl -n "$NAMESPACE" get scaledobject -o yaml > scaledobjects-1.2-saved.yaml
+SO=<name>   # once for each ScaledObject to pause
+if ! paused=$(kubectl -n "$NAMESPACE" get scaledobject "$SO" -o jsonpath='{.metadata.annotations.autoscaling\.keda\.sh/paused}'); then
+  echo "STOP: could not read $SO (see the error above). Nothing was changed. Fix it and run this again."
+elif [ "$paused" = true ]; then
+  echo "$SO is paused already: leave it"   # paused before the window, or by an earlier try (then the record has it)
+else
+  { grep -qxF "$SO" keda-paused-by-upgrade.txt || echo "$SO" >> keda-paused-by-upgrade.txt; } \
+    && kubectl -n "$NAMESPACE" annotate scaledobject "$SO" autoscaling.keda.sh/paused=true   # recorded first
+fi
+`
+
+// k8sAutoscalersBack puts back only the autoscalers this window removed or
+// paused, on success and on the way back. An autoscaler that exists again (the
+// chart made it) is kept as it is.
+const k8sAutoscalersBack = "```bash\n" +
+	"[ -f hpa-removed-by-upgrade.txt ] && while read -r h; do\n" +
+	"  kubectl -n \"$NAMESPACE\" create -f \"hpa-removed-$h.yaml\" || echo \"$h: not created (see above); if it exists already, it is kept as it is\"\n" +
+	"done < hpa-removed-by-upgrade.txt\n" +
 	"[ -f keda-paused-by-upgrade.txt ] && while read -r so; do\n" +
 	"  kubectl -n \"$NAMESPACE\" annotate scaledobject \"$so\" autoscaling.keda.sh/paused-\n" +
 	"done < keda-paused-by-upgrade.txt\n```\n"
@@ -1169,19 +1223,15 @@ func hasuraDB(in *install) (endpoint, name string) {
 // checkedDB is the host:port and database the check itself read.
 func checkedDB(r *rep) (endpoint, name string) { return dbOf(r.Options["database"]) }
 
+// dbOf is the host:port and database name of a URL. The host:port is "" when the
+// URL alone does not settle the server; the name is "" when it does not settle
+// the database (see report.DBEndpoint).
 func dbOf(raw string) (endpoint, name string) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", ""
+	endpoint, name, ok := report.DBEndpoint(raw)
+	if !ok {
+		return "", name // the name can still show a mismatch
 	}
-	if q := u.Query(); q.Get("dbname") != "" || q.Get("database") != "" {
-		return "", ""
-	}
-	port := u.Port()
-	if port == "" {
-		port = map[bool]string{true: "26257", false: "5432"}[strings.Contains(u.Scheme, "cockroach")]
-	}
-	return strings.ToLower(u.Hostname()) + ":" + port, strings.Trim(u.Path, "/")
+	return endpoint, name
 }
 
 // sameDB tells if the report proves the check read Hasura's database: same name
@@ -1189,7 +1239,7 @@ func dbOf(raw string) (endpoint, name string) {
 func sameDB(in *install, r *rep) bool {
 	he, hn := hasuraDB(in)
 	ce, cn := checkedDB(r)
-	return hn != "" && hn == cn && he == ce
+	return hn != "" && he != "" && hn == cn && he == ce
 }
 
 // confirmDB asks the operator to check the backup target when the report cannot
@@ -1222,16 +1272,123 @@ func reportsNow(in *install) string {
 	return "not set"
 }
 
-// ecsSchedules finds the EventBridge rules that start tasks in the cluster, saves the
-// enabled ones and disables them.
-const ecsSchedules = `CLUSTER_ARN=$(aws ecs describe-clusters --region "$AWS_REGION" --clusters "$ECS_CLUSTER" --query 'clusters[0].clusterArn' --output text)
-aws events list-rule-names-by-target --region "$AWS_REGION" --target-arn "$CLUSTER_ARN" --query 'RuleNames' --output text \
-  | tr '\t' '\n' | grep . > schedules-1.2-all.txt
+// ecsSchedules finds the EventBridge rules and EventBridge Scheduler schedules that
+// start a Databrain task definition in the cluster, records the enabled ones,
+// disables them and checks that they are disabled. A Databrain task definition
+// is one of the families of the services found, or one that runs a Databrain
+// image. It runs in a subshell with errexit, so any failed call stops it with
+// STOP and the operator does not go on with a schedule still enabled.
+func ecsSchedules(in *install) string {
+	var fams []string
+	for _, s := range in.Services {
+		if !probe.IsDatabrainImage(s.Image) {
+			continue // only a family that runs a Databrain image is trusted without a look
+		}
+		if f := tdFamily(s.TaskDefinition); f != "" {
+			fams = append(fams, f)
+		}
+	}
+	sort.Strings(fams)
+	return strings.Replace(ecsSchedulesScript, "@FAMILIES@", strings.Join(uniq(fams), " "), 1)
+}
+
+// tdFamily is the family of an ECS task definition ARN (or family:revision).
+func tdFamily(td string) string {
+	f := td[strings.LastIndex(td, "/")+1:]
+	if i := strings.Index(f, ":"); i >= 0 {
+		f = f[:i]
+	}
+	if strings.Trim(f, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
+		return "" // not a family name: leave it to the image check
+	}
+	return f
+}
+
+const ecsSchedulesScript = `( set -eu -o pipefail
+FAMILIES=' @FAMILIES@ '   # task definition families of the Databrain services above
+# a databrain/ path part, or a Databrain image name, as whole parts of the image reference
+IMAGES='(^|[[:space:]/])databrain/|(^|[[:space:]/])dbn-(app|express|hasura-cdb-migration|hasura-cdb|hasura|forecast|csv|mcp)(-[a-z0-9]+)*(:|@|[[:space:]]|$)'
+[ -f schedules-1.2-enabled.txt ] && [ -f scheduler-1.2-enabled.txt ] || { echo "Run the line that starts this window's records first." >&2; exit 1; }
+CLUSTER_ARN=$(aws ecs describe-clusters --region "$AWS_REGION" --clusters "$ECS_CLUSTER" --query 'clusters[0].clusterArn' --output text)
+case "$CLUSTER_ARN" in arn:*) ;; *) echo "cluster $ECS_CLUSTER not found in $AWS_REGION" >&2; exit 1 ;; esac
+# dbn <task definition>: true for a Databrain task definition. A failed read stops the block.
+dbn() {
+  fam=${1##*/}; fam=${fam%%:*}
+  case "$FAMILIES" in *" $fam "*) return 0 ;; esac
+  imgs=$(aws ecs describe-task-definition --region "$AWS_REGION" --task-definition "$1" \
+    --query 'taskDefinition.containerDefinitions[].image' --output text) || exit 1
+  grep -Eq "$IMAGES" <<< "$imgs"
+}
+# EventBridge rules. A rule that also starts other tasks is listed, not changed.
+: > schedules-1.2-shared.txt
+names=$(aws events list-rule-names-by-target --region "$AWS_REGION" --target-arn "$CLUSTER_ARN" --query 'RuleNames[]' --output text)
+printf '%s\n' "$names" | tr '\t' '\n' | grep -v '^$' > rules-on-cluster.tmp || true
+while read -r rule <&3; do
+  state=$(aws events describe-rule --region "$AWS_REGION" --name "$rule" --query State --output text)
+  [ "$state" = DISABLED ] && continue   # a rule that is off starts nothing (one this block disabled is in the record)
+  aws events list-targets-by-rule --region "$AWS_REGION" --rule "$rule" \
+    --query 'Targets[].[Arn, EcsParameters.TaskDefinitionArn]' --output text > targets.tmp
+  mine=0 other=0
+  while read -r arn td <&4; do
+    if [ "$arn" = "$CLUSTER_ARN" ] && dbn "$td"; then mine=$((mine + 1)); else other=$((other + 1)); fi
+  done 4< targets.tmp
+  [ "$mine" -gt 0 ] || continue
+  grep -qxF "$rule" schedules-1.2-enabled.txt && continue
+  if [ "$other" -gt 0 ] || [ "$state" != ENABLED ]; then
+    echo "$rule ($state)" >> schedules-1.2-shared.txt   # other tasks, or an enabled state enable-rule cannot put back
+  else
+    # save its targets as they are now (the 1.2 task definitions), for the way back
+    aws events list-targets-by-rule --region "$AWS_REGION" --rule "$rule" --output json > "rule-1.2-targets-$rule.json"
+    echo "$rule" >> schedules-1.2-enabled.txt
+  fi
+done 3< rules-on-cluster.tmp
 while read -r rule; do
-  [ "$(aws events describe-rule --region "$AWS_REGION" --name "$rule" --query 'State' --output text)" = ENABLED ] && echo "$rule"
-done < schedules-1.2-all.txt > schedules-1.2-enabled.txt
-while read -r rule; do aws events disable-rule --region "$AWS_REGION" --name "$rule"; done < schedules-1.2-enabled.txt
-cat schedules-1.2-enabled.txt   # the rules you enable again at the end
+  aws events disable-rule --region "$AWS_REGION" --name "$rule"
+  [ "$(aws events describe-rule --region "$AWS_REGION" --name "$rule" --query State --output text)" = DISABLED ] \
+    || { echo "rule $rule is still enabled" >&2; exit 1; }
+done < schedules-1.2-enabled.txt
+# EventBridge Scheduler: save each enabled schedule whole, so it can be put back as it was.
+aws scheduler list-schedules --region "$AWS_REGION" \
+  --query "Schedules[?Target.Arn=='$CLUSTER_ARN'].[GroupName, Name]" --output text > schedules-on-cluster.tmp
+while read -r grp name <&3; do
+  f="scheduler-1.2-$grp@$name.json"   # @ is not allowed in group or schedule names
+  awk -v g="$grp" -v n="$name" '($1 "") == (g "") && ($2 "") == (n "") {found = 1} END {exit !found}' scheduler-1.2-enabled.txt && continue
+  out=$(aws scheduler get-schedule --region "$AWS_REGION" --group-name "$grp" --name "$name" \
+    --query '[State, Target.EcsParameters.TaskDefinitionArn]' --output text)
+  read -r state td <<< "$out"
+  [ "$state" = ENABLED ] && dbn "$td" || continue
+  aws scheduler get-schedule --region "$AWS_REGION" --group-name "$grp" --name "$name" \
+    --query '{Description: Description, StartDate: StartDate, EndDate: EndDate, ScheduleExpressionTimezone: ScheduleExpressionTimezone, KmsKeyArn: KmsKeyArn, ActionAfterCompletion: ActionAfterCompletion, GroupName: GroupName, Name: Name, ScheduleExpression: ScheduleExpression, FlexibleTimeWindow: FlexibleTimeWindow, Target: Target, State: State}' \
+    --output json | grep -v '": null,$' > "$f"
+  echo "$grp $name $f" >> scheduler-1.2-enabled.txt
+done 3< schedules-on-cluster.tmp
+while read -r grp name f; do
+  aws scheduler update-schedule --region "$AWS_REGION" --cli-input-json "file://$f" --state DISABLED > /dev/null
+  [ "$(aws scheduler get-schedule --region "$AWS_REGION" --group-name "$grp" --name "$name" --query State --output text)" = DISABLED ] \
+    || { echo "schedule $grp/$name is still enabled" >&2; exit 1; }
+done < scheduler-1.2-enabled.txt
+rm -f rules-on-cluster.tmp targets.tmp schedules-on-cluster.tmp
+echo "Rules to enable again at the end:"; cat schedules-1.2-enabled.txt
+echo "Scheduler schedules to put back at the end:"; cat scheduler-1.2-enabled.txt
+if [ -s schedules-1.2-shared.txt ]; then
+  echo "These enabled rules also start tasks of other applications, or are in an enabled state this block does not put back. Decide each one (below), then run this block again:" >&2
+  cat schedules-1.2-shared.txt >&2; exit 2
+fi
+)
+# not "( ... ) && ...": bash ignores set -e inside a subshell on the left of && or ||
+if [ $? -eq 0 ]; then echo "SCHEDULES PAUSED"; else echo "STOP: the schedules are not all paused. Do not stop the services or go on: read the message above, fix it and run this block again."; fi
+`
+
+// ecsRulesBack enables again only the rules the stop step disabled.
+const ecsRulesBack = `while read -r rule; do
+  aws events enable-rule --region "$AWS_REGION" --name "$rule"
+done < schedules-1.2-enabled.txt
+`
+
+// ecsSchedulerBack puts back the saved Scheduler schedules as they were (enabled).
+const ecsSchedulerBack = `while read -r grp name f; do
+  aws scheduler update-schedule --region "$AWS_REGION" --cli-input-json "file://$f" > /dev/null
+done < scheduler-1.2-enabled.txt
 `
 
 // ecsStillRunning lists every task in the cluster that is not STOPPED yet, 100 at a time.

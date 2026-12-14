@@ -458,14 +458,14 @@ func shapeTable(c Check) *table {
 		if !decode(c.Data, &svcs) || len(svcs) == 0 {
 			return nil
 		}
-		t := &table{Head: []string{"Where", "Service", "Image", "Tag", "Running"}, Num: []bool{false, false, false, false, true},
+		t := &table{Head: []string{"Where", "Service", "Image", "Tag", "Count"}, Num: []bool{false, false, false, false, true},
 			Keep: []bool{false, false, false, true, true}}
 		for _, s := range svcs {
 			img := s.Image
 			if s.Registry != "" {
 				img = s.Registry + "/" + s.Image
 			}
-			t.Rows = append(t.Rows, []string{s.Platform + " " + s.Group, s.Name, img, s.Tag, strconv.Itoa(s.Replicas)})
+			t.Rows = append(t.Rows, []string{s.Platform + " " + s.Group, s.Name, img, s.Tag, orDash(CountLabel(s.Platform, s.Name, s.Replicas))})
 		}
 		return t
 	case "platform.helm":
@@ -549,4 +549,25 @@ func bytesHuman(n int64) string {
 		f /= 1024
 	}
 	return fmt.Sprintf("%.1f PiB", f)
+}
+
+// CountLabel says what the service count is: Docker lists one row per running
+// container; Kubernetes and ECS give the desired count. Jobs, CronJobs and
+// DaemonSets have no replica count, so it is "".
+func CountLabel(platform, name string, n int) string {
+	switch {
+	case platform == "docker":
+		return strconv.Itoa(n) + " running"
+	case strings.HasPrefix(name, "cronjob/"), strings.HasPrefix(name, "job/"), strings.HasPrefix(name, "daemonset/"):
+		return ""
+	default:
+		return strconv.Itoa(n) + " desired"
+	}
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }

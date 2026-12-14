@@ -60,11 +60,19 @@ var safeEnv = map[string]bool{
 	"HASURA_GRAPHQL_DATABASE_URL": true, "HASURA_GRAPHQL_METADATA_DATABASE_URL": true, "DATABASE_URL": true,
 }
 
+// componentRe finds the Databrain component in an image name.
 var componentRe = regexp.MustCompile(`dbn-(app|express|hasura-cdb-migration|hasura-cdb|hasura|forecast|csv|mcp)`)
+
+// databrainImageRe matches a Databrain image: a repository path segment named
+// databrain, or an image named after a Databrain component (with an optional
+// suffix such as -multix), and nothing that only contains those letters
+// (notdatabrain/worker, dbn-application-monitor). The runbook's IMAGES shell
+// pattern is the same rule.
+var databrainImageRe = regexp.MustCompile(`(^|/)databrain/|(^|/)dbn-(app|express|hasura-cdb-migration|hasura-cdb|hasura|forecast|csv|mcp)(-[a-z0-9]+)*(:|@|$)`)
 
 // IsDatabrainImage reports whether an image reference is a Databrain image.
 func IsDatabrainImage(img string) bool {
-	return strings.Contains(img, "databrain/") || componentRe.MatchString(img)
+	return databrainImageRe.MatchString(img)
 }
 
 // SplitImage splits "host/path/name:tag" into registry, name and tag.

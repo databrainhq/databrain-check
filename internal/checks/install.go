@@ -64,7 +64,7 @@ func AddInstallDBChecks(ctx context.Context, s *report.Section, c *db.Conn) {
 			Fix: "Databrain keeps its own data in Postgres (14 or newer) or CockroachDB."})
 		return
 	}
-	_ = c.ReadOnly(ctx, func(q db.Querier) error {
+	err := c.ReadOnly(ctx, func(q db.Querier) error {
 		dbVersion(ctx, s, q, c)
 		pooler(s, c)
 		if c.Engine == db.Postgres {
@@ -99,4 +99,5 @@ func AddInstallDBChecks(ctx context.Context, s *report.Section, c *db.Conn) {
 		}
 		return nil
 	})
+	readOnlyFailed(s, err)
 }
