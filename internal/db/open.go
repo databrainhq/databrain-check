@@ -7,6 +7,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	_ "github.com/ClickHouse/clickhouse-go/v2"
 	_ "github.com/databricks/databricks-sql-go"
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/microsoft/go-mssqldb"
 	_ "github.com/snowflakedb/gosnowflake"
@@ -205,4 +207,24 @@ func Rows(ctx context.Context, q Querier, limit int, query string, args ...any) 
 		out = append(out, row)
 	}
 	return out, rs.Err()
+}
+
+// Reason gives the part of a connect error a person can act on. The full
+// driver error starts with the address and login, so in a terminal line
+// the real cause (a quota, a wrong password, a refused host) was cut off.
+// It reports whether the database itself answered.
+func Reason(err error) (string, bool) {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return "the database answered: " + pe.Message + " (" + pe.Code + ")", true
+	}
+	inner := err
+	for {
+		next := errors.Unwrap(inner)
+		if next == nil {
+			break
+		}
+		inner = next
+	}
+	return inner.Error(), false
 }

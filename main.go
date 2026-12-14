@@ -248,8 +248,13 @@ func runProspect(ctx context.Context, r *report.Report, o opts, dbURL string) {
 func withDB(ctx context.Context, r *report.Report, dbURL string, fn func(*db.Conn)) {
 	c, err := db.Open(ctx, dbURL)
 	if err != nil {
-		r.Section("Connection").Add(report.Check{ID: "db.connect", Title: "Connect", Status: report.Fail, Detail: scrub(err.Error(), dbURL),
-			Fix: "Check the address, port, login and that this machine is allowed to connect (firewall, allowlist, VPN)."})
+		why, answered := db.Reason(err)
+		fix := "Check the address, port, login and that this machine is allowed to connect (firewall, allowlist, VPN)."
+		if answered {
+			fix = "The database was reached and refused the login. Fix what its message says (password, user, database name, quota), then run again."
+		}
+		r.Section("Connection").Add(report.Check{ID: "db.connect", Title: "Connect", Status: report.Fail,
+			Detail: scrub(why+". Full error: "+err.Error(), dbURL), Fix: fix})
 		return
 	}
 	defer c.Close()
