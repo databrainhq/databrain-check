@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Databrain check: {{.Verdict.Title}}</title>
+<style>
+:root{
+  --paper:#fff;--wash:#f6f7f9;--ink:#15181e;--ink-2:#454b57;--ink-3:#6a717e;--rule:#e3e6eb;--rule-2:#cdd2da;
+  --ok:#11683b;--ok-tint:#eef7f1;--ok-line:#b9dcc7;
+  --fix:#7f4d00;--fix-tint:#fcf5e6;--fix-line:#ecd29e;
+  --block:#a3241a;--block-tint:#fcefed;--block-line:#eebfb8;
+  --note:#1c5590;--note-tint:#eef3f9;--note-line:#c3d5ea;
+  --mute:#5d6470;--mute-tint:#f3f4f6;--mute-line:#d9dde3;
+  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --r:6px;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);font-variant-numeric:tabular-nums}
+main{max-width:840px;margin:0 auto;padding:32px 24px 56px}
+h1,h2,h3,p,ol,dl,dd{margin:0}
+.eyebrow{font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)}
+h1{font-size:22px;line-height:1.25;font-weight:650;letter-spacing:-.01em;margin-top:4px}
+.meta{margin-top:4px;color:var(--ink-3);font-size:12px;overflow-wrap:anywhere}
+section{margin-top:28px}
+h2{font-size:15px;font-weight:650;margin-bottom:8px}
+h3{font-size:13px;font-weight:600;color:var(--ink-2);margin:16px 0 6px}
+.muted{color:var(--ink-3)}
+code,.mono{font-family:var(--mono);font-size:12.5px}
+
+/* verdict */
+.verdict{margin-top:20px;padding:16px 20px;border:1px solid var(--line);border-radius:var(--r);background:var(--tint)}
+.lvl-ready{--line:var(--ok-line);--tint:var(--ok-tint);--tone:var(--ok)}
+.lvl-fix{--line:var(--fix-line);--tint:var(--fix-tint);--tone:var(--fix)}
+.lvl-blocked{--line:var(--block-line);--tint:var(--block-tint);--tone:var(--block)}
+.lvl-partial{--line:var(--mute-line);--tint:var(--mute-tint);--tone:var(--mute)}
+.lvl-already{--line:var(--note-line);--tint:var(--note-tint);--tone:var(--note)}
+.verdict .label{font-size:12px;font-weight:600;color:var(--tone);display:flex;align-items:center;gap:6px}
+.verdict .label::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--tone)}
+.verdict h2{font-size:26px;line-height:1.2;font-weight:700;letter-spacing:-.015em;margin:4px 0 0;color:var(--ink)}
+.verdict .line{margin-top:6px;color:var(--ink-2)}
+.verdict .counts{margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:13px;color:var(--ink-2)}
+.verdict .notchecked{margin-top:4px;font-size:13px;color:var(--ink-2)}
+
+/* tags: colour plus a word */
+.tag{display:inline-block;font-size:11px;font-weight:600;line-height:18px;padding:0 6px;border-radius:4px;border:1px solid;white-space:nowrap;vertical-align:1px}
+.tag.fail{color:var(--block);background:var(--block-tint);border-color:var(--block-line)}
+.tag.warn{color:var(--fix);background:var(--fix-tint);border-color:var(--fix-line)}
+.tag.pass{color:var(--ok);background:var(--ok-tint);border-color:var(--ok-line)}
+.tag.info{color:var(--note);background:var(--note-tint);border-color:var(--note-line)}
+.tag.skip{color:var(--mute);background:var(--mute-tint);border-color:var(--mute-line)}
+
+/* fix list */
+.items{list-style:none;padding:0;border:1px solid var(--rule);border-radius:var(--r)}
+.items>li{display:grid;grid-template-columns:24px 1fr;gap:12px;padding:12px 16px;border-top:1px solid var(--rule);break-inside:avoid}
+.items>li:first-child{border-top:0}
+.num{width:24px;height:24px;border-radius:50%;border:1px solid var(--rule-2);font-size:12px;font-weight:600;display:grid;place-items:center;color:var(--ink-2)}
+.items .head{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 8px;font-weight:600}
+.items .saw{margin-top:2px;color:var(--ink-2);overflow-wrap:anywhere}
+.items .fix{margin-top:6px;padding:8px 10px;background:var(--wash);border-radius:4px}
+.items .fix b{font-weight:600}
+.empty{padding:12px 16px;border:1px solid var(--rule);border-radius:var(--r);color:var(--ink-2)}
+
+/* facts */
+.facts{display:grid;grid-template-columns:200px 1fr;border:1px solid var(--rule);border-radius:var(--r)}
+.facts dt,.facts dd{padding:8px 16px;border-top:1px solid var(--rule)}
+.facts dt{color:var(--ink-3);padding-right:8px}
+.facts dd{overflow-wrap:anywhere}
+.facts dt:first-of-type,.facts dt:first-of-type+dd{border-top:0}
+.facts .sub{display:block;margin-top:2px;color:var(--ink-3);font-size:13px}
+.facts .tag{margin-left:6px}
+
+/* tables */
+.tbl{margin-top:16px}
+.tbl .cap{display:flex;justify-content:space-between;gap:12px;align-items:baseline;margin-bottom:6px}
+.tbl .cap b{font-size:13px;font-weight:600}
+.scroll{overflow-x:auto;border:1px solid var(--rule);border-radius:var(--r)}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:6px 12px;text-align:left;border-top:1px solid var(--rule);vertical-align:top}
+thead th{border-top:0;background:var(--wash);font-weight:600;color:var(--ink-2);font-size:12px;white-space:nowrap}
+td.n,th.n{text-align:right;white-space:nowrap}
+td.k{white-space:nowrap;overflow-wrap:normal}
+td{overflow-wrap:break-word}
+.items>li>div,.check>div,.facts dd{min-width:0}
+.note{margin-top:6px;font-size:12px;color:var(--ink-3)}
+
+/* next step */
+.next{padding:16px 20px;border:1px solid var(--rule);border-radius:var(--r);background:var(--wash)}
+.next ol{padding-left:20px}
+.next li+li{margin-top:4px}
+.next .trust{margin-top:12px;padding-top:12px;border-top:1px solid var(--rule);color:var(--ink-2);font-size:13px}
+
+/* all checks */
+.all{border:1px solid var(--rule);border-radius:var(--r)}
+.check{display:grid;grid-template-columns:96px 1fr;gap:12px;padding:10px 16px;border-top:1px solid var(--rule);break-inside:avoid}
+.check:first-child{border-top:0}
+.check .t{font-weight:600}
+.check .d{color:var(--ink-2);overflow-wrap:anywhere}
+.check .f{margin-top:2px;color:var(--ink-3)}
+.check .id{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+details{margin-top:6px}
+summary{cursor:pointer;color:var(--ink-3);font-size:12px}
+pre{margin:6px 0 0;padding:8px 10px;background:var(--wash);border:1px solid var(--rule);border-radius:4px;overflow:auto;font:12px/1.45 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+
+@media (max-width:600px){
+  main{padding:20px 16px 40px}
+  h1{font-size:19px}
+  .verdict{padding:14px 16px}
+  .verdict h2{font-size:22px}
+  .facts{grid-template-columns:1fr}
+  .facts dt{padding-bottom:0;border-top:1px solid var(--rule)}
+  .facts dd{border-top:0;padding-top:2px}
+  .facts dt:first-of-type{border-top:0}
+  .items>li{padding:12px}
+  .check{grid-template-columns:1fr;gap:2px;padding:10px 12px}
+  .tbl .cap{flex-direction:column;gap:0}
+}
+@media print{
+  @page{margin:14mm}
+  body{font-size:11pt}
+  main{max-width:none;padding:0}
+  .scroll{overflow:visible}
+  section{break-inside:auto}
+  h2,h3{break-after:avoid}
+  .verdict,.tag,thead th,.items .fix,.next{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+}
+</style></head><body><main>
+
+<header>
+  <div class="eyebrow">Databrain check, {{.Mode}}</div>
+  <h1>{{.Question}}</h1>
+  <p class="meta">Run on {{.When}}. {{.Meta}}</p>
+</header>
+
+<section class="verdict lvl-{{.Verdict.Level}}" aria-labelledby="verdict">
+  <div class="label">Answer</div>
+  <h2 id="verdict">{{.Verdict.Title}}</h2>
+  <p class="line">{{.Verdict.Line}}</p>
+  <p class="counts">{{.Counts}}.</p>
+  {{if .NotChecked}}<p class="notchecked"><b>Not checked:</b> {{range $i, $c := .NotChecked}}{{if $i}}; {{end}}{{$c.Title}} ({{$c.Detail}}){{end}}.</p>{{end}}
+</section>
+
+<section aria-labelledby="fix">
+  <h2 id="fix">What to fix first</h2>
+  {{if .Items}}<ol class="items">
+  {{range $i, $it := .Items}}<li>
+    <span class="num" aria-hidden="true">{{inc $i}}</span>
+    <div>
+      <div class="head"><span>{{$it.Title}}</span><span class="tag {{$it.Class}}">{{$it.Tag}}</span></div>
+      {{if and $it.Detail (ne $it.ID "shape.tenancy")}}<p class="saw">We found: {{$it.Detail}}</p>{{end}}
+      {{if $it.Fix}}<p class="fix"><b>What to do:</b> {{$it.Fix}}</p>{{end}}
+      {{with $it.Table}}{{template "table" .}}{{end}}
+    </div>
+  </li>{{end}}
+  </ol>{{else}}<p class="empty">Nothing to fix.{{if .NotChecked}} Some checks did not run: see "Not checked" above.{{end}}</p>{{end}}
+</section>
+
+{{if or .Facts .Tables}}<section aria-labelledby="found">
+  <h2 id="found">What we found</h2>
+  {{if .Facts}}<dl class="facts">
+  {{range .Facts}}<dt>{{.Label}}</dt><dd>{{.Value}}{{if .Tag}}<span class="tag {{.Class}}">{{.Tag}}</span>{{end}}{{if .Sub}}<span class="sub">{{.Sub}}</span>{{end}}</dd>
+  {{end}}</dl>{{end}}
+  {{range .Tables}}{{template "table" .}}{{end}}
+</section>{{end}}
+
+<section class="next" aria-labelledby="next">
+  <h2 id="next">Next step</h2>
+  <ol>{{range .Next}}<li>{{.}}</li>{{end}}</ol>
+  <p class="trust">This tool only read. It changed nothing and sent nothing anywhere. report.json holds exactly what this page shows, with no passwords, keys or tokens.</p>
+</section>
+
+<section aria-labelledby="all">
+  <h2 id="all">All checks <span class="muted">({{.Total}})</span></h2>
+  {{range .Sections}}<h3>{{.Name}}</h3>
+  <div class="all">
+  {{range .Rows}}<div class="check">
+    <div><span class="tag {{.Class}}">{{.Label}}</span></div>
+    <div>
+      <div class="t">{{.Title}} <span class="id">{{.ID}}</span></div>
+      {{if .Detail}}<div class="d">{{.Detail}}</div>{{end}}
+      {{if .Fix}}<div class="f">What to do: {{.Fix}}</div>{{end}}
+      {{with .Table}}{{template "table" .}}{{end}}
+      {{if .Raw}}<details><summary>Raw data, as in report.json</summary><pre>{{.Raw}}</pre></details>{{end}}
+    </div>
+  </div>{{end}}
+  </div>{{end}}
+</section>
+
+</main></body></html>
+{{define "table"}}<div class="tbl">
+  {{if .Title}}<div class="cap"><b>{{.Title}}</b><span class="muted">{{.Count}}</span></div>{{end}}
+  <div class="scroll"><table>
+    <thead><tr>{{range $i, $h := .Head}}<th class="{{if index_ok $.Num $i}}n{{end}}{{if index_ok $.Keep $i}} k{{end}}">{{$h}}</th>{{end}}</tr></thead>
+    <tbody>{{range .Rows}}<tr>{{range $i, $c := .}}<td class="{{if index_ok $.Num $i}}n{{end}}{{if index_ok $.Keep $i}} k{{end}}">{{$c}}</td>{{end}}</tr>{{end}}</tbody>
+  </table></div>
+  {{if .Note}}<p class="note">{{.Note}}</p>{{end}}
+</div>{{end}}
