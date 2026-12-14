@@ -70,6 +70,8 @@ type install struct {
 	Mixed    bool
 	DBName   string
 	Region   string
+	// Unsure lists why the runbook will not write commands for this install.
+	Unsure []string
 }
 
 // FromJSON writes the runbook for a report.json made by the upgrade mode.
@@ -243,6 +245,7 @@ func group(svcs []probe.Service, helm []probe.HelmRelease, r *rep) []*install {
 				}
 			}
 		}
+		in.Unsure = unsure(in)
 		out = append(out, in)
 	}
 	return out
@@ -354,11 +357,13 @@ func writeInstall(b *builder, r *rep, in *install, n int, many bool) {
 			"Send this runbook and report.json to your Databrain contact and book a time: we write the steps for how you start them.\n")
 	case in.Platform == "docker" && !in.Cockroach:
 		writeCompose(b, in)
-	case in.Platform == "kubernetes" && in.Mixed:
+	case len(in.Unsure) > 0:
 		b.p("### Your steps\n")
-		b.p("More than one owner deploys these workloads (%s). A single generated upgrade could leave some of them stopped. "+
-			"Send this runbook and report.json to your Databrain contact and book a time: we write the steps for each owner with you.\n",
-			strings.Join(in.Releases, ", ")+map[bool]string{true: " and plain manifests", false: ""}[len(in.Releases) == 1])
+		b.p("This install has a shape the runbook does not write commands for, because a generated step could leave part of it stopped:\n")
+		for _, u := range in.Unsure {
+			b.p("- %s", u)
+		}
+		b.p("\nSend this runbook and report.json to your Databrain contact and book a time: we write the steps for your setup with you. Until then, the guide covers each step: %s\n", GuideURL)
 	case in.Platform == "kubernetes":
 		writeKubernetes(b, r, in)
 	case in.Platform == "ecs" && !in.Cockroach:
@@ -391,8 +396,8 @@ func writeCompose(b *builder, in *install) {
 
 func writeKubernetes(b *builder, r *rep, in *install) {
 	ns := in.Group
-	hasura := firstOf(in, "hasura", "hasura-cdb")
-	backend := firstOf(in, "express")
+	hasura := servingOf(in, "hasura", "hasura-cdb")
+	backend := servingOf(in, "express")
 	b.p("### Your names\n")
 	b.p("```bash\nNAMESPACE=%s", shq(ns))
 	if in.Release != "" {
@@ -424,18 +429,21 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		b.p("The check found ingress objects in `%s`. Add the 2.0 paths before the window.\n", ns)
 	}
 	next("Save what you run today", "5. Upgrade, Save the deployment you run today")
-	b.p("```bash\numask 077")
+	b.p("Keep the files for this install in their own folder, and run every later command from it.\n")
+	b.p("```bash\nmkdir -p \"dbn-upgrade-$NAMESPACE\" && cd \"dbn-upgrade-$NAMESPACE\"\numask 077")
 	if in.Release != "" {
 		b.p("helm get values \"$RELEASE\" -n \"$NAMESPACE\" --all -o yaml > values-1.2-saved.yaml")
 	} else {
 		b.p("kubectl -n \"$NAMESPACE\" get deployments,statefulsets,cronjobs -o yaml > manifests-1.2-saved.yaml")
 	}
 	b.p("kubectl -n \"$NAMESPACE\" get deployments,statefulsets -o wide > replicas-1.2-saved.txt\n```\n")
-	lead := "Make 2.0 manifests from the saved ones"
+	lead := "Make 2.0 manifests from your source manifests (your Git repo or pipeline). `manifests-1.2-saved.yaml` is a record for the way back: " +
+		"before you apply anything from it, remove `status`, `metadata.resourceVersion`, `metadata.uid`, `metadata.creationTimestamp` and `metadata.managedFields`. In the 2.0 manifests"
 	if in.Release != "" {
-		lead = "Make `values-2.0-stopped.yaml` from the saved values"
+		lead = "Make `values-2.0-stopped.yaml` from the saved values. In it"
 	}
-	b.WriteString(lead + ": every Databrain workload at 0 replicas, Deployments with `strategy.type: Recreate`, " +
+	b.WriteString(lead + ": every Databrain workload at 0 replicas, every Databrain CronJob with `spec.suspend: true`, " +
+		"Deployments with `strategy.type: Recreate` and no `strategy.rollingUpdate` block (Kubernetes refuses both together), " +
 		"the 2.0 images in the table above, and the 2.0 settings (guide: Settings).")
 	if hasKind(in, "statefulset") {
 		b.WriteString(" StatefulSets have no `Recreate`: keep their `updateStrategy`. They stay at 0 until you start them, so no old pod runs beside a new one.")
@@ -485,10 +493,10 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	next(fmt.Sprintf("Apply %s at 0 replicas", Target), "Start Hasura, then the other services")
 	if in.Release != "" {
 		b.p("```bash\nhelm template \"$RELEASE\" \"$CHART\" --version \"$CHART_VERSION\" -n \"$NAMESPACE\" \\\n  -f values-2.0-stopped.yaml --no-hooks > plan-2.0.yaml\n```\n")
-		b.p("Read `plan-2.0.yaml`: Databrain workloads at 0, images at `%s`, no migration hook. Then:\n", Target)
+		b.p("Read `plan-2.0.yaml`: Databrain workloads at 0, CronJobs suspended, images at `%s`, no migration hook. Then:\n", Target)
 		b.p("```bash\nhelm upgrade \"$RELEASE\" \"$CHART\" --version \"$CHART_VERSION\" -n \"$NAMESPACE\" \\\n  -f values-2.0-stopped.yaml --no-hooks\n```\n")
 	} else {
-		b.p("Apply your 2.0 manifests with every Databrain workload at 0 replicas and no migration hook.\n")
+		b.p("Apply your 2.0 manifests with every Databrain workload at 0 replicas, CronJobs suspended and no migration hook.\n")
 	}
 	if in.Cockroach {
 		next("Run the CockroachDB migration Job", "CockroachDB migration Job")
@@ -550,7 +558,7 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 }
 
 func writeECS(b *builder, in *install) {
-	hasura := firstOf(in, "hasura")
+	hasura := servingOf(in, "hasura")
 	b.p("### Your names\n")
 	region := in.Region
 	if region == "" {
@@ -672,6 +680,85 @@ func firstOf(in *install, comps ...string) *probe.Service {
 
 func hasComponent(in *install, c string) bool { return firstOf(in, c) != nil }
 
+// serving reports whether a workload runs all the time (not a Job or CronJob).
+func serving(s probe.Service) bool {
+	return s.Kind != "cronjob" && s.Kind != "job" && s.Kind != "daemonset"
+}
+
+// servingOf is the one serving workload of the given components, or nil.
+func servingOf(in *install, comps ...string) *probe.Service {
+	for _, c := range comps {
+		for _, s := range workloads(in) {
+			if s.Component == c && serving(s) {
+				s := s
+				return &s
+			}
+		}
+	}
+	return nil
+}
+
+// unsure lists the shapes the runbook does not write commands for. Each one sends
+// the customer to Databrain support instead of a step that could leave part of
+// the install stopped.
+func unsure(in *install) []string {
+	var out []string
+	if in.Platform != "kubernetes" && in.Platform != "ecs" {
+		return nil
+	}
+	hasuras := 0
+	perWorkload := map[string]map[string]bool{}
+	for _, s := range in.Services {
+		k := s.Kind + "/" + s.Workload
+		if perWorkload[k] == nil {
+			perWorkload[k] = map[string]bool{}
+		}
+		if s.Component != "other" {
+			perWorkload[k][s.Component] = true
+		}
+		if s.Kind == "daemonset" {
+			out = append(out, fmt.Sprintf("Databrain runs as a DaemonSet (`%s`), which cannot be scaled to 0.", s.Workload))
+		}
+	}
+	for _, s := range workloads(in) {
+		if (s.Component == "hasura" || s.Component == "hasura-cdb") && serving(s) {
+			hasuras++
+		}
+	}
+	if hasuras != 1 {
+		out = append(out, fmt.Sprintf("The check found %d serving Hasura workloads; the runbook needs exactly one.", hasuras))
+	}
+	var shared []string
+	for k, comps := range perWorkload {
+		if len(comps) > 1 {
+			shared = append(shared, "`"+strings.TrimPrefix(k, "/")+"`")
+		}
+	}
+	sort.Strings(shared)
+	if len(shared) > 0 {
+		out = append(out, "More than one Databrain service runs in one workload ("+strings.Join(shared, ", ")+"), so they cannot start in the guide's order.")
+	}
+	if in.Platform == "kubernetes" {
+		if in.Mixed {
+			owners := strings.Join(in.Releases, ", ")
+			if len(in.Releases) == 1 {
+				owners += " and plain manifests"
+			}
+			out = append(out, "More than one owner deploys these workloads ("+owners+").")
+		}
+		if in.Release != "" && in.Helm == nil {
+			out = append(out, fmt.Sprintf("The workloads name Helm release `%s`, but `helm list` did not confirm it. Run the check again where `helm` can read the release, or tell us how you deploy.", in.Release))
+		}
+		for _, s := range in.Services {
+			if s.ReleaseNS != "" && s.ReleaseNS != in.Group {
+				out = append(out, fmt.Sprintf("Helm stores release `%s` in namespace `%s`, not in `%s`.", s.Release, s.ReleaseNS, in.Group))
+				break
+			}
+		}
+	}
+	return out
+}
+
 func hasKind(in *install, kind string) bool {
 	for _, s := range in.Services {
 		if s.Kind == kind {
@@ -684,7 +771,10 @@ func hasKind(in *install, kind string) bool {
 // migrationImage is the CockroachDB migration Job image, in the customer's
 // registry when the serving Hasura comes from one.
 func migrationImage(in *install) string {
-	return img20(firstOf(in, "hasura-cdb-migration", "hasura-cdb"), "public.ecr.aws/databrain/dbn-hasura-cdb-migration:"+Target, "hasura-cdb-migration")
+	if m := firstOf(in, "hasura-cdb-migration"); m != nil {
+		return img20(m, "", "")
+	}
+	return img20(servingOf(in, "hasura-cdb"), "public.ecr.aws/databrain/dbn-hasura-cdb-migration:"+Target, "hasura-cdb-migration")
 }
 
 // ingressCount is the number of ingress objects the check found in a namespace.
@@ -707,16 +797,13 @@ func sqlIdent(name string) string {
 	if strings.HasPrefix(name, "<") {
 		return name
 	}
-	if strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789_") == "" && name != "" {
-		return name
-	}
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // migrationLike is the serving Hasura with its component set to the migration Job,
 // so the Job image lands in the same registry.
 func migrationLike(in *install) probe.Service {
-	if h := firstOf(in, "hasura-cdb"); h != nil {
+	if h := servingOf(in, "hasura-cdb"); h != nil {
 		c := *h
 		c.Component = "hasura-cdb-migration"
 		return c

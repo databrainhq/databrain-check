@@ -28,15 +28,16 @@ type Service struct {
 	EnvSafe   map[string]string `json:"envValues,omitempty"` // only the non-secret settings below
 
 	// Where the service is defined, so a runbook can name it. None of these are secret.
-	Kind           string   `json:"kind,omitempty"`           // Kubernetes: deployment, statefulset, cronjob, job
-	Workload       string   `json:"workload,omitempty"`       // Kubernetes workload name
-	Container      string   `json:"container,omitempty"`      // container name inside the workload or task
-	Release        string   `json:"release,omitempty"`        // Helm release that manages the workload
-	ComposeService string   `json:"composeService,omitempty"` // Compose service name
-	ComposeDir     string   `json:"composeDir,omitempty"`     // folder Compose runs in
-	ComposeFiles   []string `json:"composeFiles,omitempty"`   // Compose files, in order
-	TaskDefinition string   `json:"taskDefinition,omitempty"` // ECS task definition ARN in use
-	ExecEnabled    *bool    `json:"execEnabled,omitempty"`    // ECS Exec on the service
+	Kind           string   `json:"kind,omitempty"`             // Kubernetes: deployment, statefulset, cronjob, job
+	Workload       string   `json:"workload,omitempty"`         // Kubernetes workload name
+	Container      string   `json:"container,omitempty"`        // container name inside the workload or task
+	Release        string   `json:"release,omitempty"`          // Helm release that manages the workload
+	ReleaseNS      string   `json:"releaseNamespace,omitempty"` // namespace that stores that release, when the annotation names one
+	ComposeService string   `json:"composeService,omitempty"`   // Compose service name
+	ComposeDir     string   `json:"composeDir,omitempty"`       // folder Compose runs in
+	ComposeFiles   []string `json:"composeFiles,omitempty"`     // Compose files, in order
+	TaskDefinition string   `json:"taskDefinition,omitempty"`   // ECS task definition ARN in use
+	ExecEnabled    *bool    `json:"execEnabled,omitempty"`      // ECS Exec on the service
 }
 
 // HelmRelease is one Helm release in a namespace that runs Databrain.
@@ -270,6 +271,7 @@ func Kubernetes(ctx context.Context, namespace string) ([]Service, map[string]st
 			s := newService("kubernetes", it.Metadata.Namespace, strings.ToLower(it.Kind)+"/"+it.Metadata.Name+"/"+c.Name, c.Image, reps, env)
 			s.Kind, s.Workload, s.Container = strings.ToLower(it.Kind), it.Metadata.Name, c.Name
 			s.Release = it.Metadata.Annotations["meta.helm.sh/release-name"]
+			s.ReleaseNS = it.Metadata.Annotations["meta.helm.sh/release-namespace"]
 			if s.Release == "" && it.Metadata.Labels["app.kubernetes.io/managed-by"] == "Helm" {
 				s.Release = it.Metadata.Labels["app.kubernetes.io/instance"]
 			}
