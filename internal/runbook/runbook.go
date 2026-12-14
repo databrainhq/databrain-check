@@ -100,9 +100,9 @@ func FromJSON(b []byte) (string, error) {
 		}
 	}
 	b2 := &builder{}
-	writeHeader(b2, &r)
-	writeFixFirst(b2, &r)
 	installs := group(svcs, helm, &r)
+	writeHeader(b2, &r)
+	writeFixFirst(b2, &r, len(installs) > 1)
 	for _, in := range installs {
 		in.DBName = "<app database of this install>"
 		if len(installs) == 1 {
@@ -150,7 +150,7 @@ func writeHeader(b *builder, r *rep) {
 	b.p("Values in `<angle brackets>` are ones the check could not read. Fill them in before the window.\n")
 }
 
-func writeFixFirst(b *builder, r *rep) {
+func writeFixFirst(b *builder, r *rep, many bool) {
 	b.p("## 1. Fix these before the window\n")
 	n := 0
 	for _, want := range []string{"FAIL", "WARN", "SKIP"} {
@@ -158,6 +158,9 @@ func writeFixFirst(b *builder, r *rep) {
 			for _, c := range s.Checks {
 				if c.Status != want || (want == "SKIP" && !guideChecks[c.ID]) {
 					continue
+				}
+				if many && c.ID == "platform.version" {
+					continue // each install's own version is in its section
 				}
 				n++
 				var line string
@@ -245,7 +248,7 @@ func group(svcs []probe.Service, helm []probe.HelmRelease, r *rep) []*install {
 				}
 			}
 		}
-		in.Unsure = unsure(in)
+		in.Unsure = unsure(in, r)
 		out = append(out, in)
 	}
 	return out
@@ -300,9 +303,7 @@ func writeInstall(b *builder, r *rep, in *install, n int, many bool) {
 	b.p("| What | Value |\n|---|---|")
 	b.p("| Platform | %s |", map[string]string{"kubernetes": "Kubernetes", "docker": "Docker Compose", "ecs": "Amazon ECS"}[in.Platform])
 	b.p("| App database | %s |", db)
-	if c := r.find("platform.version"); c != nil {
-		b.p("| Databrain today | %s |", oneLine(c.Detail))
-	}
+	b.p("| Databrain today | %s |", versionsOf(in))
 	if in.Platform == "kubernetes" {
 		if in.Mixed {
 			b.p("| Helm release | more than one owner: %s%s |", "`"+strings.Join(in.Releases, "`, `")+"`", map[bool]string{true: ", and plain manifests", false: ""}[len(in.Releases) == 1])
@@ -384,14 +385,14 @@ func writeCompose(b *builder, in *install) {
 		dir = "<the folder where you run docker compose>"
 	}
 	b.p("Before the window, in `%s`:\n", dir)
-	b.p("```bash\ncd %s\ndocker run --rm --entrypoint tar public.ecr.aws/databrain/dbn-hasura-multix:%s \\\n  -C /usr/local/share -c databrain | tar -x\n"+
+	b.p("```bash\ncd %s\ndocker run --rm --entrypoint tar %s \\\n  -C /usr/local/share -c databrain | tar -x\n"+
 		"./databrain/databrain init     # writes databrain.yaml from your running install\n"+
 		"./databrain/databrain check    # tests everything, changes nothing\n"+
-		"./databrain/databrain plan     # pulls the 2.0 images and shows each change\n```\n", shq(dir), Target)
+		"./databrain/databrain plan     # pulls the 2.0 images and shows each change\n```\n", shq(dir), img20(servingOf(in, "hasura"), "public.ecr.aws/databrain/dbn-hasura-multix:"+Target, ""))
 	b.p("Expect exit 0 and no `FAIL` line. Then, in the window, with traffic closed:\n")
 	b.p("```bash\n./databrain/databrain upgrade\n```\n")
 	b.p("If it stops, its last line, `NEXT`, says what to run. When it says done, do the guide's checks (step 7) and embed checks (step 8), then reopen traffic. " +
-		"To go back: `./databrain/databrain rollback`.\n")
+		"To go back: `./databrain/databrain rollback` when Postgres runs in your Compose files. When Postgres runs outside them, restore your backup by hand (guide: Roll back).\n")
 }
 
 func writeKubernetes(b *builder, r *rep, in *install) {
@@ -511,7 +512,7 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		b.p("Restore Hasura to its saved count (%d) through your values, with hooks still off, and wait for the rollout. Then check each serving replica's metadata with the guide's `get_inconsistent_metadata` command.\n", countOf(hasura))
 	} else {
 		b.p("Start one Hasura replica first, wait for its readiness line, then restore its saved count (%d).\n", countOf(hasura))
-		b.p("```bash\nkubectl -n \"$NAMESPACE\" rollout status %s/\"$HASURA_DEPLOYMENT\" --timeout=60m\nfor pod in $(kubectl -n \"$NAMESPACE\" get pods -o name | grep \"$HASURA_DEPLOYMENT\"); do\n  echo \"$pod\"\n  kubectl -n \"$NAMESPACE\" logs \"$pod\" -c \"$HASURA_CONTAINER\" | grep -E 'DBN_HASURA_READINESS|DBN-MIGRATE FAILED'\ndone\n```\n", kindOf(hasura))
+		b.p("```bash\nkubectl -n \"$NAMESPACE\" rollout status %s/\"$HASURA_DEPLOYMENT\" --timeout=60m\nkubectl -n \"$NAMESPACE\" logs %s/\"$HASURA_DEPLOYMENT\" -c \"$HASURA_CONTAINER\" | grep -E 'DBN_HASURA_READINESS|DBN-MIGRATE FAILED'\n```\n", kindOf(hasura), kindOf(hasura))
 	}
 	b.p("Expected: `DBN_HASURA_READINESS` with `\"status\":\"ready\"` or `\"degraded\"`. Anything else: stop and read the guide's \"If something goes wrong\".\n")
 	next("Run the held data updates", "6. Run the held data updates")
@@ -520,7 +521,7 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 			"Use a fresh Job name for each command. Then apply the three `run` jobs, each previewed first, then with `--apply`: " +
 			"`copilot-message-order`, `companies-plan`, `theme-logo`.\n")
 	} else {
-		b.p("```bash\nHASURA_POD=$(kubectl -n \"$NAMESPACE\" get pods -o name | grep \"$HASURA_DEPLOYMENT\" | head -n 1)\nkubectl -n \"$NAMESPACE\" exec \"$HASURA_POD\" -c \"$HASURA_CONTAINER\" -- dbn-backfill list\n```\n")
+		b.p("```bash\nkubectl -n \"$NAMESPACE\" exec %s/\"$HASURA_DEPLOYMENT\" -c \"$HASURA_CONTAINER\" -- dbn-backfill list\n```\n", kindOf(hasura))
 		b.p("Apply each job in the `run` group: preview it with its name, then run it again with `--apply`.\n")
 	}
 	next("Start the other services in this order", "Start the other services")
@@ -583,6 +584,9 @@ func writeECS(b *builder, in *install) {
 		b.p("**3. Turn on ECS Exec for `%s`.** The check found it off, and step 6 (held data updates) needs it. Give the Hasura task role Session Manager permissions.\n", hasura.Workload)
 	}
 	b.p("### In the window (the site is down)\n")
+	b.p("**Pause autoscaling first.** If a service uses Application Auto Scaling (`aws application-autoscaling describe-scalable-targets --region \"$AWS_REGION\" --service-namespace ecs`), suspend it so no policy or scheduled action starts old tasks:\n")
+	b.p("```bash\naws application-autoscaling register-scalable-target --region \"$AWS_REGION\" --service-namespace ecs \\\n  --resource-id \"service/$ECS_CLUSTER/<service>\" --scalable-dimension ecs:service:DesiredCount \\\n  --suspended-state DynamicScalingInSuspended=true,DynamicScalingOutSuspended=true,ScheduledScalingSuspended=true\n```\n")
+	b.p("Run it only for services that already have a scalable target. Resume them (the same command with `false`) after the checks at the end.\n")
 	b.p("**Stop every service** (guide: Stop all Databrain services):\n")
 	b.p("```bash")
 	for _, s := range workloads(in) {
@@ -617,7 +621,7 @@ func writeECS(b *builder, in *install) {
 func alreadyOn2(in *install) bool {
 	n := 0
 	for _, s := range in.Services {
-		if s.Component == "other" {
+		if s.Component == "other" || !serving(s) {
 			continue
 		}
 		v, ok := checks.ParseVer(s.Tag)
@@ -633,7 +637,9 @@ func alreadyOn2(in *install) bool {
 func workloads(in *install) []probe.Service {
 	seen := map[string]bool{}
 	var out []probe.Service
-	for _, s := range sorted(in.Services) {
+	ordered := sorted(in.Services)
+	sort.SliceStable(ordered, func(i, j int) bool { return !ordered[i].Init && ordered[j].Init })
+	for _, s := range ordered {
 		k := s.Kind + "/" + s.Workload
 		if s.Workload == "" {
 			k = s.Name
@@ -682,7 +688,38 @@ func hasComponent(in *install, c string) bool { return firstOf(in, c) != nil }
 
 // serving reports whether a workload runs all the time (not a Job or CronJob).
 func serving(s probe.Service) bool {
-	return s.Kind != "cronjob" && s.Kind != "job" && s.Kind != "daemonset"
+	return !s.Init && s.Kind != "cronjob" && s.Kind != "job" && s.Kind != "daemonset"
+}
+
+// versionsOf lists the tags the serving workloads of one install run.
+func versionsOf(in *install) string {
+	seen := map[string]bool{}
+	var tags []string
+	for _, s := range in.Services {
+		if serving(s) && s.Component != "other" && !seen[s.Tag] {
+			seen[s.Tag] = true
+			tags = append(tags, s.Tag)
+		}
+	}
+	sort.Strings(tags)
+	if len(tags) == 0 {
+		return "not read"
+	}
+	return strings.Join(tags, ", ")
+}
+
+// engineOf is the app database engine the check connected to: cockroach, postgres or "".
+func engineOf(r *rep) string {
+	c := r.find("db.version")
+	switch {
+	case c == nil:
+		return ""
+	case strings.HasPrefix(c.Detail, "CockroachDB"):
+		return "cockroach"
+	case strings.HasPrefix(c.Detail, "PostgreSQL"):
+		return "postgres"
+	}
+	return ""
 }
 
 // servingOf is the one serving workload of the given components, or nil.
@@ -701,10 +738,36 @@ func servingOf(in *install, comps ...string) *probe.Service {
 // unsure lists the shapes the runbook does not write commands for. Each one sends
 // the customer to Databrain support instead of a step that could leave part of
 // the install stopped.
-func unsure(in *install) []string {
+func unsure(in *install, r *rep) []string {
 	var out []string
 	if in.Platform != "kubernetes" && in.Platform != "ecs" {
 		return nil
+	}
+	if c := r.find("platform.ecs"); c != nil && in.Platform == "ecs" {
+		out = append(out, "The ECS check did not finish ("+oneLine(c.Detail)+"), so the list of services may be incomplete.")
+	}
+	var old, newer bool
+	for _, s := range in.Services {
+		if !serving(s) || s.Component == "other" {
+			continue
+		}
+		if v, ok := checks.ParseVer(s.Tag); ok && v.Major >= 2 {
+			newer = true
+		} else {
+			old = true
+		}
+	}
+	if old && newer {
+		out = append(out, "Some serving workloads already run 2.x and some run 1.x.")
+	}
+	if h := servingOf(in, "hasura", "hasura-cdb"); h != nil {
+		if h.Replicas == 0 {
+			out = append(out, fmt.Sprintf("Hasura (`%s`) runs 0 replicas today.", h.Workload))
+		}
+		eng := engineOf(r)
+		if (eng == "postgres" && h.Component == "hasura-cdb") || (eng == "cockroach" && h.Component == "hasura") {
+			out = append(out, fmt.Sprintf("The app database is %s, but Hasura (`%s`) runs the image for the other engine.", map[string]string{"postgres": "PostgreSQL", "cockroach": "CockroachDB"}[eng], h.Workload))
+		}
 	}
 	hasuras := 0
 	perWorkload := map[string]map[string]bool{}
@@ -745,6 +808,9 @@ func unsure(in *install) []string {
 				owners += " and plain manifests"
 			}
 			out = append(out, "More than one owner deploys these workloads ("+owners+").")
+		}
+		if in.Helm != nil && in.Helm.Status != "deployed" {
+			out = append(out, fmt.Sprintf("Helm release `%s` has status `%s`, not `deployed`.", in.Helm.Name, in.Helm.Status))
 		}
 		if in.Release != "" && in.Helm == nil {
 			out = append(out, fmt.Sprintf("The workloads name Helm release `%s`, but `helm list` did not confirm it. Run the check again where `helm` can read the release, or tell us how you deploy.", in.Release))

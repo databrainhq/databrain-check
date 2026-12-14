@@ -31,6 +31,7 @@ type Service struct {
 	Kind           string   `json:"kind,omitempty"`             // Kubernetes: deployment, statefulset, cronjob, job
 	Workload       string   `json:"workload,omitempty"`         // Kubernetes workload name
 	Container      string   `json:"container,omitempty"`        // container name inside the workload or task
+	Init           bool     `json:"init,omitempty"`             // a Kubernetes init container, not a serving one
 	Release        string   `json:"release,omitempty"`          // Helm release that manages the workload
 	ReleaseNS      string   `json:"releaseNamespace,omitempty"` // namespace that stores that release, when the annotation names one
 	ComposeService string   `json:"composeService,omitempty"`   // Compose service name
@@ -260,7 +261,7 @@ func Kubernetes(ctx context.Context, namespace string) ([]Service, map[string]st
 		if it.Spec.Replicas != nil {
 			reps = *it.Spec.Replicas
 		}
-		for _, c := range append(ps.Containers, ps.InitContainers...) {
+		for i, c := range append(ps.Containers, ps.InitContainers...) {
 			if !IsDatabrainImage(c.Image) {
 				continue
 			}
@@ -269,7 +270,7 @@ func Kubernetes(ctx context.Context, namespace string) ([]Service, map[string]st
 				env[e.Name] = e.Value // valueFrom (secrets) stays empty
 			}
 			s := newService("kubernetes", it.Metadata.Namespace, strings.ToLower(it.Kind)+"/"+it.Metadata.Name+"/"+c.Name, c.Image, reps, env)
-			s.Kind, s.Workload, s.Container = strings.ToLower(it.Kind), it.Metadata.Name, c.Name
+			s.Kind, s.Workload, s.Container, s.Init = strings.ToLower(it.Kind), it.Metadata.Name, c.Name, i >= len(ps.Containers)
 			s.Release = it.Metadata.Annotations["meta.helm.sh/release-name"]
 			s.ReleaseNS = it.Metadata.Annotations["meta.helm.sh/release-namespace"]
 			if s.Release == "" && it.Metadata.Labels["app.kubernetes.io/managed-by"] == "Helm" {
@@ -307,6 +308,7 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 		clusters = v.ClusterArns
 	}
 	var svcs []Service
+	var unread []string
 	for _, cl := range clusters {
 		out, err := aws("ecs", "list-services", "--cluster", cl)
 		if err != nil {
@@ -332,6 +334,7 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 			for _, s := range ds.Services {
 				out, err := aws("ecs", "describe-task-definition", "--task-definition", s.TaskDefinition)
 				if err != nil {
+					unread = append(unread, s.ServiceName)
 					continue
 				}
 				var td struct {
@@ -362,6 +365,9 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 				}
 			}
 		}
+	}
+	if len(unread) > 0 {
+		return svcs, fmt.Errorf("could not read the task definition of %s", strings.Join(unread, ", "))
 	}
 	return svcs, nil
 }
