@@ -458,7 +458,7 @@ func shapeTable(c Check) *table {
 		if !decode(c.Data, &svcs) || len(svcs) == 0 {
 			return nil
 		}
-		t := &table{Head: []string{"Where", "Service", "Image", "Tag", "Running"}, Num: []bool{false, false, false, false, true},
+		t := &table{Head: []string{"Where", "Service", "Image", "Tag", "Desired"}, Num: []bool{false, false, false, false, true},
 			Keep: []bool{false, false, false, true, true}}
 		for _, s := range svcs {
 			img := s.Image

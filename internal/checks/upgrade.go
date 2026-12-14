@@ -123,7 +123,7 @@ func AddPlatformChecks(s *report.Section, svcs []probe.Service, facts map[string
 	keycloakOff := false
 	for _, v := range svcs {
 		key := v.Platform + ": " + v.Group
-		groups[key] = append(groups[key], fmt.Sprintf("%s (%s:%s, %d running)", v.Component, v.Image, v.Tag, v.Replicas))
+		groups[key] = append(groups[key], fmt.Sprintf("%s (%s:%s, %d desired)", v.Component, v.Image, v.Tag, v.Replicas))
 		if v.Component != "other" && v.Component != "hasura-cdb-migration" {
 			tags[v.Tag]++
 		}
