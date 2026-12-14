@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/koushik-databrain/databrain-check/internal/report"
+	"github.com/databrainhq/databrain-check/internal/report"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"

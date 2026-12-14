@@ -1,4 +1,4 @@
-module github.com/koushik-databrain/databrain-check
+module github.com/databrainhq/databrain-check
 
 go 1.27.5
 

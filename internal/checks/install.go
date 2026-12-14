@@ -6,9 +6,9 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/koushik-databrain/databrain-check/internal/db"
-	"github.com/koushik-databrain/databrain-check/internal/probe"
-	"github.com/koushik-databrain/databrain-check/internal/report"
+	"github.com/databrainhq/databrain-check/internal/db"
+	"github.com/databrainhq/databrain-check/internal/probe"
+	"github.com/databrainhq/databrain-check/internal/report"
 )
 
 const QCanCreatePG = `SELECT has_database_privilege(current_database(), 'CREATE')`

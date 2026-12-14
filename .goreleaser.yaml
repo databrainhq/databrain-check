@@ -14,8 +14,14 @@ archives:
         formats: [zip]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files: [README.md, LICENSE]
+  # Raw binaries too, for the npm launcher and for people who want one file.
+  - id: raw
+    formats: [binary]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 checksum:
   name_template: checksums.txt
   algorithm: sha256
 changelog:
   sort: asc
+release:
+  replace_existing_artifacts: true

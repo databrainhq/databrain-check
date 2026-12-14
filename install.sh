@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs databrain-check from GitHub Releases and checks its SHA-256 first.
-# Usage: curl -fsSL https://raw.githubusercontent.com/koushik-databrain/databrain-check/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/databrainhq/databrain-check/main/install.sh | sh
 # Options (environment): VERSION=v0.1.0  BINDIR=/usr/local/bin
 set -eu
 
-REPO="koushik-databrain/databrain-check"
+REPO="databrainhq/databrain-check"
 VERSION="${VERSION:-latest}"
 BINDIR="${BINDIR:-}"
 

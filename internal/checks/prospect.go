@@ -11,9 +11,9 @@ import (
 	"cloud.google.com/go/bigquery"
 	"google.golang.org/api/iterator"
 
-	"github.com/koushik-databrain/databrain-check/internal/db"
-	"github.com/koushik-databrain/databrain-check/internal/redact"
-	"github.com/koushik-databrain/databrain-check/internal/report"
+	"github.com/databrainhq/databrain-check/internal/db"
+	"github.com/databrainhq/databrain-check/internal/redact"
+	"github.com/databrainhq/databrain-check/internal/report"
 )
 
 // Column is one column of one table, read from the catalog.

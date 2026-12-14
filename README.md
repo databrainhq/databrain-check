@@ -32,19 +32,26 @@ With Node.js 18 or newer (no install step, nothing runs at install time):
 npx @databrainhq/check upgrade
 ```
 
-npm fetches `@databrainhq/check` and the one binary package for your OS and CPU. Each version is built and
-published by this repo's GitHub Actions with [npm provenance](https://docs.npmjs.com/generating-provenance-statements),
-so the npm page links the package to the exact commit and build that made it.
+`@databrainhq/check` is one small package (about 9 KB) with no dependencies and no install script. On first
+run it downloads only the binary for your OS and CPU from this version's
+[GitHub release](https://github.com/databrainhq/databrain-check/releases), checks its SHA-256 against the hash
+inside the npm package, and keeps it in `~/.cache/databrain-check`. If the hash does not match, nothing runs.
+Each version is published by this repo's GitHub Actions with
+[npm provenance](https://docs.npmjs.com/generating-provenance-statements), so the npm page links the package,
+and the hashes in it, to the exact commit and build.
+
+Offline, or a server that cannot reach github.com: download the binary yourself and run
+`DATABRAIN_CHECK_BINARY=/path/to/databrain-check npx @databrainhq/check upgrade`. It is checked against the same hash.
 
 Without Node.js, download the archive for your platform from
-[Releases](https://github.com/koushik-databrain/databrain-check/releases), check it, and unpack it. It is one
+[Releases](https://github.com/databrainhq/databrain-check/releases), check it, and unpack it. It is one
 file with no dependencies.
 
 ```sh
 # check the download against the published checksums
 sha256sum -c checksums.txt --ignore-missing
 # or check that GitHub Actions built it from this repo
-gh attestation verify databrain-check_*_linux_amd64.tar.gz --repo koushik-databrain/databrain-check
+gh attestation verify databrain-check_*_linux_amd64.tar.gz --repo databrainhq/databrain-check
 ```
 
 [`install.sh`](install.sh) does the same download and checksum check for Linux and macOS. Read it before you run it.
