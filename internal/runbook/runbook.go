@@ -666,14 +666,25 @@ func writeECS(b *builder, r *rep, in *install) {
 		b.p("**3. Turn on ECS Exec for `%s`.** The check found it off, and step 6 (held data updates) needs it. Give the Hasura task role Session Manager permissions.\n", hasura.Workload)
 	}
 	b.p("### In the window (the site is down)\n")
+	b.p("Keep this window's files in their own folder, and run every command below from it:\n")
+	b.p("```bash\nmkdir -p \"dbn-upgrade-$ECS_CLUSTER\" && cd \"dbn-upgrade-$ECS_CLUSTER\"\n```\n")
 	b.p("**Pause autoscaling first.** If a service uses Application Auto Scaling (`aws application-autoscaling describe-scalable-targets --region \"$AWS_REGION\" --service-namespace ecs`), suspend it so no policy or scheduled action starts old tasks:\n")
 	b.p("```bash\naws application-autoscaling register-scalable-target --region \"$AWS_REGION\" --service-namespace ecs \\\n  --resource-id \"service/$ECS_CLUSTER/<service>\" --scalable-dimension ecs:service:DesiredCount \\\n  --suspended-state DynamicScalingInSuspended=true,DynamicScalingOutSuspended=true,ScheduledScalingSuspended=true\n```\n")
 	b.p("Run it only for services that already have a scalable target. First save their current settings: " +
 		"`aws application-autoscaling describe-scalable-targets --region \"$AWS_REGION\" --service-namespace ecs > scaling-1.2-saved.json`. " +
 		"After the checks at the end, set each target's `SuspendedState` back to the saved values, not to `false`.\n")
-	b.p("**Pause the schedules that start Databrain tasks** (guide: Stop all Databrain services). A schedule that is idle now can start a 1.2.x task during the migration. Save each one's state and disable the enabled ones:\n")
-	b.p("```bash\n%s```\n", ecsSchedules)
-	b.p("If you use EventBridge Scheduler (`aws scheduler list-schedules`), pause each schedule whose target is `$CLUSTER_ARN` in the console, and note it in `schedules-1.2-enabled.txt`.\n")
+	b.p("**Pause the schedules that start Databrain tasks** (guide: Stop all Databrain services). A schedule that is idle now can start a 1.2.x task during the migration. " +
+		"First start this window's schedule records. Run this line once per window, before the block below. On a retry in the same window, skip it: the first try's records must stay.\n")
+	b.p("```bash\n: > schedules-1.2-enabled.txt; : > scheduler-1.2-enabled.txt\n```\n")
+	b.p("Then run this block. It finds the EventBridge rules and EventBridge Scheduler schedules that start a Databrain task definition in this cluster " +
+		"(one of the families of the services above, or one that runs a Databrain image), records the enabled ones, disables them, and checks that they are disabled. " +
+		"Rules and schedules that start other applications' tasks are not changed.\n")
+	b.p("```bash\n%s```\n", ecsSchedules(in))
+	b.p("Go on only when it prints `SCHEDULES PAUSED`. If it prints `STOP`, do not go on: fix the error above it (often a missing `events:`, `scheduler:` or `ecs:DescribeTaskDefinition` permission) and run the block again. " +
+		"If it lists rules in `schedules-1.2-shared.txt`, those rules also start tasks of other applications, so disabling them pauses those too. Decide each with its owner: " +
+		"disable the whole rule (`aws events disable-rule --region \"$AWS_REGION\" --name <rule>`, then add its name to `schedules-1.2-enabled.txt`), " +
+		"or save its targets (`aws events list-targets-by-rule --region \"$AWS_REGION\" --rule <rule> > <rule>-targets-1.2-saved.json`) and remove only the Databrain target (`aws events remove-targets`), to put back from that file at the end. Then run the block again.\n")
+	b.p("A schedule that starts tasks through the Scheduler universal target (`aws-sdk:ecs:runTask`) does not name the cluster, so the block cannot find it: pause it by hand and write it down.\n")
 	b.p("**Stop every service.** First save the IDs of the tasks running now, so you can prove each one stopped:\n")
 	b.p("```bash")
 	var names []string
@@ -737,9 +748,14 @@ func writeECS(b *builder, r *rep, in *install) {
 	}
 	b.p("Then check it yourself and the embed (guide steps 7 and 8), put the 2.0 task definitions in your Terraform or pipeline, and reopen traffic. " +
 		"Then move the backend (and workers) to the revision with today's `IS_ENABLE_SCHEDULE_REPORT` value, and set the autoscaling back from `scaling-1.2-saved.json`. " +
-		"Point each rule in `schedules-1.2-enabled.txt` at its 2.0 task definition, then enable it again (`aws events enable-rule --name <rule>`). " +
-		"Way back: the saved task definitions above, on restored databases (guide: Roll back), with the Hasura grace period from `hasura-grace-1.2-saved.txt`, " +
-		"the autoscaling from `scaling-1.2-saved.json`, and only the rules in `schedules-1.2-enabled.txt` enabled again.\n")
+		"Then turn the schedules back on, pointed at 2.0. Turn on only what the records list: a rule or schedule that was off before the window stays off.\n")
+	b.p("- EventBridge rules: point each rule in `schedules-1.2-enabled.txt` at its 2.0 task definition (`aws events put-targets`), then enable it:\n")
+	b.p("```bash\n%s```\n", ecsRulesBack)
+	b.p("- EventBridge Scheduler: each line of `scheduler-1.2-enabled.txt` names a saved schedule file. Copy each file to a `scheduler-2.0-*.json` file, set its `TaskDefinitionArn` to the 2.0 revision, " +
+		"and apply the copy: `aws scheduler update-schedule --region \"$AWS_REGION\" --cli-input-json file://scheduler-2.0-<group>-<name>.json`. Keep the saved 1.2 files for the way back.\n")
+	b.p("Way back: the saved task definitions above, on restored databases (guide: Roll back), with the Hasura grace period from `hasura-grace-1.2-saved.txt` " +
+		"and the autoscaling from `scaling-1.2-saved.json`. Point the rules back at the 1.2 task definitions, then turn on again only what the records list, from the saved files as they are:\n")
+	b.p("```bash\n%s%s```\n", ecsRulesBack, ecsSchedulerBack)
 }
 
 // alreadyOn2 is true when every Databrain service runs a 2.x or later tag. The
@@ -1211,16 +1227,110 @@ func reportsNow(in *install) string {
 	return "not set"
 }
 
-// ecsSchedules finds the EventBridge rules that start tasks in the cluster, saves the
-// enabled ones and disables them.
-const ecsSchedules = `CLUSTER_ARN=$(aws ecs describe-clusters --region "$AWS_REGION" --clusters "$ECS_CLUSTER" --query 'clusters[0].clusterArn' --output text)
-aws events list-rule-names-by-target --region "$AWS_REGION" --target-arn "$CLUSTER_ARN" --query 'RuleNames' --output text \
-  | tr '\t' '\n' | grep . > schedules-1.2-all.txt
+// ecsSchedules finds the EventBridge rules and EventBridge Scheduler schedules that
+// start a Databrain task definition in the cluster, records the enabled ones,
+// disables them and checks that they are disabled. A Databrain task definition
+// is one of the families of the services found, or one that runs a Databrain
+// image. It runs in a subshell with errexit, so any failed call stops it with
+// STOP and the operator does not go on with a schedule still enabled.
+func ecsSchedules(in *install) string {
+	var fams []string
+	for _, s := range in.Services {
+		if f := tdFamily(s.TaskDefinition); f != "" {
+			fams = append(fams, f)
+		}
+	}
+	sort.Strings(fams)
+	return strings.Replace(ecsSchedulesScript, "@FAMILIES@", strings.Join(uniq(fams), " "), 1)
+}
+
+// tdFamily is the family of an ECS task definition ARN (or family:revision).
+func tdFamily(td string) string {
+	f := td[strings.LastIndex(td, "/")+1:]
+	if i := strings.Index(f, ":"); i >= 0 {
+		f = f[:i]
+	}
+	if strings.Trim(f, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
+		return "" // not a family name: leave it to the image check
+	}
+	return f
+}
+
+const ecsSchedulesScript = `( set -eu -o pipefail
+FAMILIES=' @FAMILIES@ '   # task definition families of the Databrain services above
+IMAGES='databrain/|dbn-(app|express|hasura-cdb-migration|hasura-cdb|hasura|forecast|csv|mcp)'
+[ -f schedules-1.2-enabled.txt ] && [ -f scheduler-1.2-enabled.txt ] || { echo "Run the line that starts this window's records first." >&2; exit 1; }
+CLUSTER_ARN=$(aws ecs describe-clusters --region "$AWS_REGION" --clusters "$ECS_CLUSTER" --query 'clusters[0].clusterArn' --output text)
+case "$CLUSTER_ARN" in arn:*) ;; *) echo "cluster $ECS_CLUSTER not found in $AWS_REGION" >&2; exit 1 ;; esac
+# dbn <task definition>: true for a Databrain task definition. A failed read stops the block.
+dbn() {
+  fam=${1##*/}; fam=${fam%%:*}
+  case "$FAMILIES" in *" $fam "*) return 0 ;; esac
+  imgs=$(aws ecs describe-task-definition --region "$AWS_REGION" --task-definition "$1" \
+    --query 'taskDefinition.containerDefinitions[].image' --output text) || exit 1
+  grep -Eq "$IMAGES" <<< "$imgs"
+}
+# EventBridge rules. A rule that also starts other tasks is listed, not changed.
+: > schedules-1.2-shared.txt
+names=$(aws events list-rule-names-by-target --region "$AWS_REGION" --target-arn "$CLUSTER_ARN" --query 'RuleNames[]' --output text)
+printf '%s\n' "$names" | tr '\t' '\n' | grep -v '^$' > rules-on-cluster.tmp || true
+while read -r rule <&3; do
+  state=$(aws events describe-rule --region "$AWS_REGION" --name "$rule" --query State --output text)
+  aws events list-targets-by-rule --region "$AWS_REGION" --rule "$rule" \
+    --query 'Targets[].[Arn, EcsParameters.TaskDefinitionArn]' --output text > targets.tmp
+  mine=0 other=0
+  while read -r arn td <&4; do
+    if [ "$arn" = "$CLUSTER_ARN" ] && dbn "$td"; then mine=$((mine + 1)); else other=$((other + 1)); fi
+  done 4< targets.tmp
+  [ "$mine" -gt 0 ] && [ "$state" = ENABLED ] || continue
+  grep -qxF "$rule" schedules-1.2-enabled.txt && continue
+  if [ "$other" -gt 0 ]; then echo "$rule" >> schedules-1.2-shared.txt; else echo "$rule" >> schedules-1.2-enabled.txt; fi
+done 3< rules-on-cluster.tmp
 while read -r rule; do
-  [ "$(aws events describe-rule --region "$AWS_REGION" --name "$rule" --query 'State' --output text)" = ENABLED ] && echo "$rule"
-done < schedules-1.2-all.txt > schedules-1.2-enabled.txt
-while read -r rule; do aws events disable-rule --region "$AWS_REGION" --name "$rule"; done < schedules-1.2-enabled.txt
-cat schedules-1.2-enabled.txt   # the rules you enable again at the end
+  aws events disable-rule --region "$AWS_REGION" --name "$rule"
+  [ "$(aws events describe-rule --region "$AWS_REGION" --name "$rule" --query State --output text)" = DISABLED ] \
+    || { echo "rule $rule is still enabled" >&2; exit 1; }
+done < schedules-1.2-enabled.txt
+# EventBridge Scheduler: save each enabled schedule whole, so it can be put back as it was.
+aws scheduler list-schedules --region "$AWS_REGION" \
+  --query "Schedules[?Target.Arn=='$CLUSTER_ARN'].[GroupName, Name]" --output text > schedules-on-cluster.tmp
+while read -r grp name <&3; do
+  f="scheduler-1.2-$grp-$name.json"
+  grep -q " $f\$" scheduler-1.2-enabled.txt && continue
+  out=$(aws scheduler get-schedule --region "$AWS_REGION" --group-name "$grp" --name "$name" \
+    --query '[State, Target.EcsParameters.TaskDefinitionArn]' --output text)
+  read -r state td <<< "$out"
+  [ "$state" = ENABLED ] && dbn "$td" || continue
+  aws scheduler get-schedule --region "$AWS_REGION" --group-name "$grp" --name "$name" \
+    --query '{Description: Description, StartDate: StartDate, EndDate: EndDate, ScheduleExpressionTimezone: ScheduleExpressionTimezone, KmsKeyArn: KmsKeyArn, ActionAfterCompletion: ActionAfterCompletion, GroupName: GroupName, Name: Name, ScheduleExpression: ScheduleExpression, FlexibleTimeWindow: FlexibleTimeWindow, Target: Target, State: State}' \
+    --output json | grep -v '": null,$' > "$f"
+  echo "$grp $name $f" >> scheduler-1.2-enabled.txt
+done 3< schedules-on-cluster.tmp
+while read -r grp name f; do
+  aws scheduler update-schedule --region "$AWS_REGION" --cli-input-json "file://$f" --state DISABLED > /dev/null
+  [ "$(aws scheduler get-schedule --region "$AWS_REGION" --group-name "$grp" --name "$name" --query State --output text)" = DISABLED ] \
+    || { echo "schedule $grp/$name is still enabled" >&2; exit 1; }
+done < scheduler-1.2-enabled.txt
+rm -f rules-on-cluster.tmp targets.tmp schedules-on-cluster.tmp
+echo "Rules to enable again at the end:"; cat schedules-1.2-enabled.txt
+echo "Scheduler schedules to put back at the end:"; cat scheduler-1.2-enabled.txt
+if [ -s schedules-1.2-shared.txt ]; then
+  echo "These enabled rules also start tasks of other applications. Decide each one (below), then run this block again:" >&2
+  cat schedules-1.2-shared.txt >&2; exit 2
+fi
+) && echo "SCHEDULES PAUSED" || echo "STOP: the schedules are not all paused. Do not stop the services or go on: read the message above, fix it and run this block again."
+`
+
+// ecsRulesBack enables again only the rules the stop step disabled.
+const ecsRulesBack = `while read -r rule; do
+  aws events enable-rule --region "$AWS_REGION" --name "$rule"
+done < schedules-1.2-enabled.txt
+`
+
+// ecsSchedulerBack puts back the saved Scheduler schedules as they were (enabled).
+const ecsSchedulerBack = `while read -r grp name f; do
+  aws scheduler update-schedule --region "$AWS_REGION" --cli-input-json "file://$f" > /dev/null
+done < scheduler-1.2-enabled.txt
 `
 
 // ecsStillRunning lists every task in the cluster that is not STOPPED yet, 100 at a time.
