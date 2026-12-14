@@ -113,13 +113,17 @@ func Decide(r *Report) Verdict {
 			next = append(next, "Run the check once per install, with that install's app database in DATABRAIN_CHECK_DB_URL.")
 		}
 		w, nx := db.missing("most upgrade checks need it")
-		why, next = append(why, w...), append(next, nx...)
+		why = append(why, w...)
+		if len(installs) <= 1 || !db.noURL { // with many installs, the line above already says which URL to set
+			next = append(next, nx...)
+		}
 		switch {
 		case already && !ecsUnfinished:
 			v.Level, v.Title = Already, "Already on 2.x"
 			v.Line = "This install already runs Databrain 2. There is no 2.0.0 upgrade to do."
 		case already:
 			v.Level, v.Title = Partial, "Not fully checked"
+			v.Items = append(v.Items, ecs)
 			v.Line = "The services found run Databrain 2, but the Amazon ECS check did not finish, so some services may not have been read. " +
 				"Give the aws CLI the read access the ECS item says, then run the check again."
 		case len(fails) > 0:
@@ -128,6 +132,9 @@ func Decide(r *Report) Verdict {
 			v.Items = append(v.Items, db.skipped...)
 		case len(why) > 0:
 			v.Level, v.Title = Partial, "Not fully checked"
+			if ecsUnfinished {
+				v.Items = append(v.Items, ecs)
+			}
 			if len(next) == 0 {
 				next = []string{"Run the check again to finish."}
 			}
