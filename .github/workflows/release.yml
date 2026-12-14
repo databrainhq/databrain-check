@@ -28,3 +28,24 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/checksums.txt
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish to npm with provenance
+        env:
+          # Empty once npm trusted publishing is set up for each package; then OIDC is used.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          node npm/scripts/build.mjs dist "$version" npm-out
+          # Platform packages first, so the main package never points at a missing version.
+          for dir in npm-out/check-* npm-out/check; do
+            name=$(node -p "require('./$dir/package.json').name")
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "$name@$version is already published"
+              continue
+            fi
+            (cd "$dir" && npm publish --provenance --access public)
+          done

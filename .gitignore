@@ -2,3 +2,4 @@ databrain-check
 /dist/
 databrain-check-*/
 *.gz
+npm-out/

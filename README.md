@@ -26,24 +26,28 @@ Run `databrain-check <mode> --show-queries` to print every query a mode can run,
 
 ## Install
 
-Linux and macOS:
+With Node.js 18 or newer (no install step, nothing runs at install time):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/koushik-databrain/databrain-check/main/install.sh | sh
+npx @databrainhq/check upgrade
 ```
 
-The script picks your OS and CPU, downloads the release, and checks its SHA-256 before it installs.
-Prefer to read it first? Download `install.sh`, read it, then run it.
+npm fetches `@databrainhq/check` and the one binary package for your OS and CPU. Each version is built and
+published by this repo's GitHub Actions with [npm provenance](https://docs.npmjs.com/generating-provenance-statements),
+so the npm page links the package to the exact commit and build that made it.
 
-Windows, or by hand: download the archive for your platform from
-[Releases](https://github.com/koushik-databrain/databrain-check/releases), check it against `checksums.txt`,
-and unpack it. It is one file with no dependencies.
-
-Every release is signed with GitHub build provenance. To verify:
+Without Node.js, download the archive for your platform from
+[Releases](https://github.com/koushik-databrain/databrain-check/releases), check it, and unpack it. It is one
+file with no dependencies.
 
 ```sh
+# check the download against the published checksums
+sha256sum -c checksums.txt --ignore-missing
+# or check that GitHub Actions built it from this repo
 gh attestation verify databrain-check_*_linux_amd64.tar.gz --repo koushik-databrain/databrain-check
 ```
+
+[`install.sh`](install.sh) does the same download and checksum check for Linux and macOS. Read it before you run it.
 
 ## Use
 
@@ -55,7 +59,7 @@ the services.
 ```sh
 export DATABRAIN_CHECK_DB_URL='postgres://user:pass@db.internal:5432/databrain'
 
-databrain-check install            # before a new install
+npx @databrainhq/check install    # or: databrain-check install
 databrain-check upgrade            # before the 2.0 upgrade
 databrain-check prospect           # on a warehouse, with a read-only login
 databrain-check prospect --hide-names   # same, with schema and table names hashed
