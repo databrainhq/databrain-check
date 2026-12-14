@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/koushik-databrain/databrain-check/internal/db"
-	"github.com/koushik-databrain/databrain-check/internal/probe"
-	"github.com/koushik-databrain/databrain-check/internal/report"
+	"github.com/databrainhq/databrain-check/internal/db"
+	"github.com/databrainhq/databrain-check/internal/probe"
+	"github.com/databrainhq/databrain-check/internal/report"
 )
 
 // Upgrade SQL. Copied from the Databrain 2.0 upgrade guide so the results match.

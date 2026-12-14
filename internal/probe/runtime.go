@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/koushik-databrain/databrain-check/internal/redact"
+	"github.com/databrainhq/databrain-check/internal/redact"
 )
 
 // Service is one running Databrain service found on a platform.

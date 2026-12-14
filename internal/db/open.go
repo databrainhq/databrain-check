@@ -21,7 +21,7 @@ import (
 	_ "github.com/snowflakedb/gosnowflake"
 	"google.golang.org/api/option"
 
-	"github.com/koushik-databrain/databrain-check/internal/redact"
+	"github.com/databrainhq/databrain-check/internal/redact"
 )
 
 // Engines the tool can read.

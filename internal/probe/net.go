@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/koushik-databrain/databrain-check/internal/redact"
-	"github.com/koushik-databrain/databrain-check/internal/report"
+	"github.com/databrainhq/databrain-check/internal/redact"
+	"github.com/databrainhq/databrain-check/internal/report"
 )
 
 // Target is an address a Databrain install may need to reach.

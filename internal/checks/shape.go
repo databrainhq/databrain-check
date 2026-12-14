@@ -6,8 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/koushik-databrain/databrain-check/internal/redact"
-	"github.com/koushik-databrain/databrain-check/internal/report"
+	"github.com/databrainhq/databrain-check/internal/redact"
+	"github.com/databrainhq/databrain-check/internal/report"
 )
 
 // Column names that usually hold the customer a row belongs to.

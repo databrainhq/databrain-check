@@ -17,11 +17,11 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/koushik-databrain/databrain-check/internal/checks"
-	"github.com/koushik-databrain/databrain-check/internal/db"
-	"github.com/koushik-databrain/databrain-check/internal/probe"
-	"github.com/koushik-databrain/databrain-check/internal/redact"
-	"github.com/koushik-databrain/databrain-check/internal/report"
+	"github.com/databrainhq/databrain-check/internal/checks"
+	"github.com/databrainhq/databrain-check/internal/db"
+	"github.com/databrainhq/databrain-check/internal/probe"
+	"github.com/databrainhq/databrain-check/internal/redact"
+	"github.com/databrainhq/databrain-check/internal/report"
 )
 
 // version is set at build time.

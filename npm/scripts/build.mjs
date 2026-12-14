@@ -1,7 +1,8 @@
-// Builds the npm packages from a goreleaser dist folder.
+// Builds the npm package from a goreleaser dist folder.
 // Usage: node npm/scripts/build.mjs <dist dir> <version> <out dir>
-// Writes <out>/check-<os>-<cpu>/ (one per platform) and <out>/check/.
-import { cpSync, chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+// The package holds a small launcher and the SHA-256 of each raw binary in
+// the GitHub release; the launcher downloads and checks the one it needs.
+import { chmodSync, cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const [dist, version, outArg] = process.argv.slice(2);
@@ -16,76 +17,44 @@ if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) {
 const root = resolve(import.meta.dirname, "..", "..");
 const out = resolve(outArg);
 rmSync(out, { recursive: true, force: true });
-mkdirSync(out, { recursive: true });
 
-const goToNode = { os: { linux: "linux", darwin: "darwin", windows: "win32" }, arch: { amd64: "x64", arm64: "arm64" } };
-const repository = { type: "git", url: "git+https://github.com/koushik-databrain/databrain-check.git" };
-const common = {
-  version,
-  license: "Apache-2.0",
-  homepage: "https://github.com/koushik-databrain/databrain-check#readme",
-  repository,
-  bugs: { url: "https://github.com/koushik-databrain/databrain-check/issues" },
-};
-
-const artifacts = JSON.parse(readFileSync(join(dist, "artifacts.json"), "utf8"));
-const bins = artifacts.filter((a) => a.type === "Binary");
-const platforms = [];
-for (const a of bins) {
-  const os = goToNode.os[a.goos];
-  const cpu = goToNode.arch[a.goarch];
-  if (!os || !cpu) continue;
-  const name = `@databrainhq/check-${os}-${cpu}`;
-  const dir = join(out, `check-${os}-${cpu}`);
-  const exe = os === "win32" ? "databrain-check.exe" : "databrain-check";
-  mkdirSync(join(dir, "bin"), { recursive: true });
-  cpSync(resolve(root, a.path), join(dir, "bin", exe));
-  chmodSync(join(dir, "bin", exe), 0o755);
-  writeFileSync(
-    join(dir, "package.json"),
-    JSON.stringify(
-      {
-        name,
-        ...common,
-        description: `The databrain-check binary for ${os} ${cpu}. Install @databrainhq/check instead.`,
-        os: [os],
-        cpu: [cpu],
-        files: ["bin/"],
-        preferUnplugged: true,
-      },
-      null,
-      2
-    ) + "\n"
-  );
-  writeFileSync(join(dir, "README.md"), `# ${name}\n\nThe databrain-check binary for ${os} ${cpu}. Use [@databrainhq/check](https://www.npmjs.com/package/@databrainhq/check).\n`);
-  cpSync(join(root, "LICENSE"), join(dir, "LICENSE"));
-  platforms.push(name);
+// Raw binaries are listed in checksums.txt as databrain-check_<version>_<os>_<arch>[.exe].
+const want = ["linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64", "windows_amd64", "windows_arm64"];
+const sums = {};
+for (const line of readFileSync(join(dist, "checksums.txt"), "utf8").split("\n")) {
+  const [sha, file] = line.trim().split(/\s+/);
+  const m = file && file.match(/^databrain-check_(.+)_([a-z]+_[a-z0-9]+)(\.exe)?$/);
+  if (m && m[1] === version && want.includes(m[2])) sums[m[2]] = { file, sha256: sha };
 }
-if (platforms.length !== 6) {
-  console.error(`expected 6 platform builds, found ${platforms.length}: ${platforms.join(", ")}`);
+const missing = want.filter((k) => !sums[k]);
+if (missing.length) {
+  console.error(`checksums.txt has no raw binary for: ${missing.join(", ")}`);
   process.exit(1);
 }
 
-const main = join(out, "check");
-cpSync(join(root, "npm", "check"), main, { recursive: true });
-chmodSync(join(main, "bin", "databrain-check.js"), 0o755);
-cpSync(join(root, "README.md"), join(main, "README.md"));
-cpSync(join(root, "LICENSE"), join(main, "LICENSE"));
+cpSync(join(root, "npm", "check"), out, { recursive: true });
+chmodSync(join(out, "bin", "databrain-check.js"), 0o755);
+cpSync(join(root, "README.md"), join(out, "README.md"));
+cpSync(join(root, "LICENSE"), join(out, "LICENSE"));
+writeFileSync(join(out, "checksums.json"), JSON.stringify(sums, null, 2) + "\n");
 writeFileSync(
-  join(main, "package.json"),
+  join(out, "package.json"),
   JSON.stringify(
     {
       name: "@databrainhq/check",
-      ...common,
+      version,
       description: "Read-only checks before you install, upgrade or try Databrain. It sends nothing.",
       keywords: ["databrain", "self-hosted", "preflight", "upgrade", "cli"],
+      license: "Apache-2.0",
+      homepage: "https://github.com/databrainhq/databrain-check#readme",
+      repository: { type: "git", url: "git+https://github.com/databrainhq/databrain-check.git" },
+      bugs: { url: "https://github.com/databrainhq/databrain-check/issues" },
       bin: { "databrain-check": "bin/databrain-check.js" },
-      files: ["bin/"],
+      files: ["bin/", "checksums.json"],
       engines: { node: ">=18" },
-      optionalDependencies: Object.fromEntries(platforms.sort().map((p) => [p, version])),
     },
     null,
     2
   ) + "\n"
 );
-console.log(`built ${platforms.length + 1} packages in ${out}`);
+console.log(`built @databrainhq/check ${version} in ${out}`);
