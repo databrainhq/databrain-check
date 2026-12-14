@@ -101,8 +101,14 @@ func FromJSON(b []byte) (string, error) {
 	}
 	b2 := &builder{}
 	installs := group(svcs, helm, &r)
+	if len(installs) > 1 {
+		for _, in := range installs {
+			in.Unsure = append(in.Unsure, fmt.Sprintf("The report covers %d installs, and the database checks ran for one database at most. "+
+				"Run the check once per install, with that install's database in `DATABRAIN_CHECK_DB_URL`.", len(installs)))
+		}
+	}
 	writeHeader(b2, &r)
-	writeFixFirst(b2, &r, len(installs) > 1)
+	writeFixFirst(b2, &r)
 	for _, in := range installs {
 		in.DBName = "<app database of this install>"
 		if len(installs) == 1 {
@@ -150,7 +156,7 @@ func writeHeader(b *builder, r *rep) {
 	b.p("Values in `<angle brackets>` are ones the check could not read. Fill them in before the window.\n")
 }
 
-func writeFixFirst(b *builder, r *rep, many bool) {
+func writeFixFirst(b *builder, r *rep) {
 	b.p("## 1. Fix these before the window\n")
 	n := 0
 	for _, want := range []string{"FAIL", "WARN", "SKIP"} {
@@ -158,9 +164,6 @@ func writeFixFirst(b *builder, r *rep, many bool) {
 			for _, c := range s.Checks {
 				if c.Status != want || (want == "SKIP" && !guideChecks[c.ID]) {
 					continue
-				}
-				if many && c.ID == "platform.version" {
-					continue // each install's own version is in its section
 				}
 				n++
 				var line string
@@ -211,9 +214,6 @@ func group(svcs []probe.Service, helm []probe.HelmRelease, r *rep) []*install {
 			keys = append(keys, k)
 		}
 		in.Services = append(in.Services, s)
-		if strings.Contains(s.Component, "cdb") {
-			in.Cockroach = true
-		}
 	}
 	dbIsCockroach := false
 	if c := r.find("db.version"); c != nil && strings.HasPrefix(c.Detail, "CockroachDB") {
@@ -223,8 +223,12 @@ func group(svcs []probe.Service, helm []probe.HelmRelease, r *rep) []*install {
 	var out []*install
 	for _, k := range keys {
 		in := byKey[k]
-		if dbIsCockroach && len(byKey) == 1 {
-			in.Cockroach = true
+		// The serving Hasura image says which engine this install runs. Without
+		// one, the database the check connected to decides (one install only).
+		if h := servingOf(in, "hasura", "hasura-cdb"); h != nil {
+			in.Cockroach = h.Component == "hasura-cdb"
+		} else {
+			in.Cockroach = dbIsCockroach && len(byKey) == 1
 		}
 		releases := map[string]bool{}
 		plain := false
@@ -340,6 +344,15 @@ func writeInstall(b *builder, r *rep, in *install, n int, many bool) {
 		}
 	}
 	b.p("")
+	if len(in.Unsure) > 0 {
+		b.p("### Your steps\n")
+		b.p("This install has a shape the runbook does not write commands for, because a generated step could leave part of it stopped:\n")
+		for _, u := range in.Unsure {
+			b.p("- %s", u)
+		}
+		b.p("\nSend this runbook and report.json to your Databrain contact and book a time: we write the steps for your setup with you. Until then, the guide covers each step: %s\n", GuideURL)
+		return
+	}
 	if alreadyOn2(in) {
 		b.p("This install already runs Databrain 2.x. There is nothing to upgrade here.\n")
 		return
@@ -358,13 +371,6 @@ func writeInstall(b *builder, r *rep, in *install, n int, many bool) {
 			"Send this runbook and report.json to your Databrain contact and book a time: we write the steps for how you start them.\n")
 	case in.Platform == "docker" && !in.Cockroach:
 		writeCompose(b, in)
-	case len(in.Unsure) > 0:
-		b.p("### Your steps\n")
-		b.p("This install has a shape the runbook does not write commands for, because a generated step could leave part of it stopped:\n")
-		for _, u := range in.Unsure {
-			b.p("- %s", u)
-		}
-		b.p("\nSend this runbook and report.json to your Databrain contact and book a time: we write the steps for your setup with you. Until then, the guide covers each step: %s\n", GuideURL)
 	case in.Platform == "kubernetes":
 		writeKubernetes(b, r, in)
 	case in.Platform == "ecs" && !in.Cockroach:
@@ -435,9 +441,10 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	if in.Release != "" {
 		b.p("helm get values \"$RELEASE\" -n \"$NAMESPACE\" --all -o yaml > values-1.2-saved.yaml")
 	} else {
-		b.p("kubectl -n \"$NAMESPACE\" get deployments,statefulsets,cronjobs -o yaml > manifests-1.2-saved.yaml")
+		b.p("kubectl -n \"$NAMESPACE\" get %s -o yaml > manifests-1.2-saved.yaml", workloadRefs(in, true))
 	}
-	b.p("kubectl -n \"$NAMESPACE\" get deployments,statefulsets -o wide > replicas-1.2-saved.txt\n```\n")
+	b.p("kubectl -n \"$NAMESPACE\" get %s -o wide > replicas-1.2-saved.txt\n```\n", workloadRefs(in, false))
+	b.p("These save only the Databrain workloads the check found, not other apps in the namespace.\n")
 	lead := "Make 2.0 manifests from your source manifests (your Git repo or pipeline). `manifests-1.2-saved.yaml` is a record for the way back: " +
 		"before you apply anything from it, remove `status`, `metadata.resourceVersion`, `metadata.uid`, `metadata.creationTimestamp` and `metadata.managedFields`. In the 2.0 manifests"
 	if in.Release != "" {
@@ -621,7 +628,7 @@ func writeECS(b *builder, in *install) {
 func alreadyOn2(in *install) bool {
 	n := 0
 	for _, s := range in.Services {
-		if s.Component == "other" || !serving(s) {
+		if s.Component == "other" || s.Init || s.Kind == "job" {
 			continue
 		}
 		v, ok := checks.ParseVer(s.Tag)
@@ -787,6 +794,9 @@ func unsure(in *install, r *rep) []string {
 		if (s.Component == "hasura" || s.Component == "hasura-cdb") && serving(s) {
 			hasuras++
 		}
+		if s.Init && s.Kind != "job" && s.Kind != "cronjob" {
+			out = append(out, fmt.Sprintf("`%s` runs a Databrain image only as an init container, so the runbook cannot tell how to restart it.", s.Workload))
+		}
 	}
 	if hasuras != 1 {
 		out = append(out, fmt.Sprintf("The check found %d serving Hasura workloads; the runbook needs exactly one.", hasuras))
@@ -823,6 +833,18 @@ func unsure(in *install, r *rep) []string {
 		}
 	}
 	return out
+}
+
+// workloadRefs lists the Databrain workloads as kind/name for kubectl, with
+// CronJobs when withCron is set. Jobs are left out.
+func workloadRefs(in *install, withCron bool) string {
+	var refs []string
+	for _, s := range workloads(in) {
+		if s.Kind == "deployment" || s.Kind == "statefulset" || (withCron && s.Kind == "cronjob") {
+			refs = append(refs, shq(s.Kind+"/"+s.Workload))
+		}
+	}
+	return strings.Join(refs, " ")
 }
 
 func hasKind(in *install, kind string) bool {

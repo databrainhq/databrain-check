@@ -329,8 +329,12 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 					DesiredCount         int
 					EnableExecuteCommand bool
 				}
+				Failures []struct{ Arn, Reason string }
 			}
 			_ = json.Unmarshal(out, &ds)
+			for _, f := range ds.Failures {
+				unread = append(unread, last(f.Arn)+" ("+f.Reason+")")
+			}
 			for _, s := range ds.Services {
 				out, err := aws("ecs", "describe-task-definition", "--task-definition", s.TaskDefinition)
 				if err != nil {
@@ -367,7 +371,7 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 		}
 	}
 	if len(unread) > 0 {
-		return svcs, fmt.Errorf("could not read the task definition of %s", strings.Join(unread, ", "))
+		return svcs, fmt.Errorf("could not read these services or their task definitions: %s", strings.Join(unread, ", "))
 	}
 	return svcs, nil
 }
