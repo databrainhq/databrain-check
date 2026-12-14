@@ -296,7 +296,9 @@ func image20(s probe.Service) string {
 
 // mirror is where the 2.0 image goes in the customer's own registry, if they use one.
 func mirror(s probe.Service) string {
-	if s.Registry == "public.ecr.aws" || s.Component == "other" {
+	// public.ecr.aws is a shared host: only Databrain's own repository there is the
+	// upstream. A customer repository on it (public.ecr.aws/acme/...) is kept.
+	if (s.Registry == "public.ecr.aws" && strings.HasPrefix(s.Image, "databrain/")) || s.Component == "other" {
 		return ""
 	}
 	pub := image20(s)
@@ -307,7 +309,8 @@ func writeInstall(b *builder, r *rep, in *install, n int, many bool) {
 	title := map[string]string{"kubernetes": "Kubernetes namespace", "docker": "Docker Compose project", "ecs": "Amazon ECS cluster"}[in.Platform]
 	b.p("## %d. Your install: %s `%s`\n", n, title, in.Group)
 	if many {
-		b.p("The check found more than one Databrain install. Upgrade each one on its own, with its own backup.\n")
+		b.p("The check found more than one Databrain install. If two of them use the same app database, stop all of them " +
+			"before any one starts 2.0, and upgrade them together. Upgrade them one at a time only when each has its own database.\n")
 	}
 	db := "Postgres"
 	if in.Cockroach {
@@ -407,9 +410,15 @@ func writeCompose(b *builder, in *install) {
 		"./databrain/databrain init     # writes databrain.yaml from your running install\n"+
 		"./databrain/databrain check    # tests everything, changes nothing\n"+
 		"./databrain/databrain plan     # pulls the 2.0 images and shows each change\n```\n", shq(dir), img20(servingOf(in, "hasura"), "public.ecr.aws/databrain/dbn-hasura-multix:"+Target, ""))
-	b.p("Expect exit 0 and no `FAIL` line. Then, in the window, with traffic closed:\n")
+	b.p("Expect exit 0 and no `FAIL` line.\n")
+	b.p("Hold scheduled reports until you have checked 2.0 (guide: Pause and resume scheduled reports). In your Compose files, "+
+		"set this on the backend and on every scheduled-report worker. Today the backend has it %s.\n", reportsNow(in))
+	b.p("```yaml\nenvironment:\n  IS_ENABLE_SCHEDULE_REPORT: \"pause\"\n```\n")
+	b.p("Then, in the window, with traffic closed:\n")
 	b.p("```bash\n./databrain/databrain upgrade\n```\n")
 	b.p("If it stops, its last line, `NEXT`, says what to run. When it says done, do the guide's checks (step 7) and embed checks (step 8), then reopen traffic. " +
+		"Then put `IS_ENABLE_SCHEDULE_REPORT` back to its value from before the window and recreate the backend and the workers " +
+		"(`docker compose up -d --no-deps --force-recreate <service>`). " +
 		"To go back: `./databrain/databrain rollback` when Postgres runs in your Compose files. When Postgres runs outside them, restore your backup by hand (guide: Roll back).\n")
 }
 
@@ -440,9 +449,13 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	next := func(title, guide string) { step++; b.p("**%d. %s** (guide: %s)\n", step, title, guide) }
 	next("Run preflight as a Job with the 2.0 backend image", "3. Check your settings with the 2.0 image")
 	b.p("Start from this Job. Copy `env` and `envFrom` from the backend%s, with the settings you plan to deploy.\n", ifName(backend, " `%s`"))
-	b.p("```yaml\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: databrain-preflight-20\n  namespace: %s\nspec:\n  backoffLimit: 0\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: preflight\n          image: %s\n          command: [\"node\", \"dist/preflight.js\"]\n          # Add the backend's env and envFrom here.\n```\n",
+	b.p("```yaml\napiVersion: batch/v1\nkind: Job\nmetadata:\n  generateName: databrain-preflight-20-\n  namespace: %s\nspec:\n  backoffLimit: 0\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: preflight\n          image: %s\n          command: [\"node\", \"dist/preflight.js\"]\n          # Add the backend's env and envFrom here.\n```\n",
 		ns, img20(backend, "public.ecr.aws/databrain/dbn-express-multix:"+Target, ""))
-	b.p("Continue when its log ends with `PREFLIGHT OK`. Fix each `PREFLIGHT FAIL <NAME>` and run it again.\n")
+	b.p("Save it as `databrain-preflight-20.yaml`. Each `create` makes a new Job, so a second attempt never reads the first one's result:\n")
+	b.p("```bash\nPREFLIGHT_JOB=$(kubectl -n \"$NAMESPACE\" create -f databrain-preflight-20.yaml -o name)\n" +
+		"until kubectl -n \"$NAMESPACE\" get \"$PREFLIGHT_JOB\" -o jsonpath='{.status.succeeded}{.status.failed}' | grep -q 1; do sleep 5; done\n" +
+		"kubectl -n \"$NAMESPACE\" logs \"$PREFLIGHT_JOB\"\n```\n")
+	b.p("Continue when its log ends with `PREFLIGHT OK`. Fix each `PREFLIGHT FAIL <NAME>` and create a new Job again.\n")
 	if n := ingressCount(r, ns); n > 0 {
 		next("Route the new paths in your ingress", "4. Route the new paths (own ingress only)")
 		b.p("The check found ingress objects in `%s`. Add the 2.0 paths before the window.\n", ns)
@@ -464,7 +477,8 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	}
 	b.WriteString(lead + ": every Databrain workload at 0 replicas, every Databrain CronJob with `spec.suspend: true`, " +
 		"Deployments with `strategy.type: Recreate` and no `strategy.rollingUpdate` block (Kubernetes refuses both together), " +
-		"the 2.0 images in the table above, and the 2.0 settings (guide: Settings).")
+		"the 2.0 images in the table above, the 2.0 settings (guide: Settings), and `IS_ENABLE_SCHEDULE_REPORT: \"pause\"` on the backend and every scheduled-report worker, " +
+		"so 2.0 sends no report before you check it (today the backend has it " + reportsNow(in) + ").")
 	if hasKind(in, "statefulset") {
 		b.WriteString(" StatefulSets have no `Recreate`: keep their `updateStrategy`. They stay at 0 until you start them, so no old pod runs beside a new one.")
 	}
@@ -477,7 +491,9 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 
 	b.p("### In the window (the site is down)\n")
 	next("Close traffic, pause automation and stop every Databrain workload", "5. Stop all Databrain services")
-	b.p("Pause Argo CD, Flux and autoscalers first. Then:\n")
+	b.p("Pause Argo CD and Flux first. Save the autoscalers, then remove the ones that scale Databrain workloads, so none starts an old pod:\n")
+	b.p("```bash\nkubectl -n \"$NAMESPACE\" get hpa -o yaml > hpa-1.2-saved.yaml\nkubectl -n \"$NAMESPACE\" get hpa   # delete each one whose target is a Databrain workload\n```\n")
+	b.p("If you use KEDA, pause each ScaledObject with the annotation `autoscaling.keda.sh/paused: \"true\"` instead. Then:\n")
 	b.p("```bash")
 	var crons []probe.Service
 	for _, w := range workloads(in) {
@@ -502,6 +518,7 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	b.p("kubectl -n \"$NAMESPACE\" get pods\n```\n")
 	b.p("Wait until every old Databrain pod is gone, terminating pods too. Keep the database pods running. Suspend any other Job or hook that can start old code.\n")
 	next("Back up and test the restore", "5. Back up and test the restore")
+	confirmDB(b, in)
 	if in.Cockroach {
 		id := sqlIdent(in.DBName)
 		b.p("Run the two CockroachDB migration checks again, save the table list and `count(*)` per table, then:\n")
@@ -531,8 +548,12 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	if in.Cockroach {
 		b.p("Restore Hasura to its saved count (%d) through your values, with hooks still off, and wait for the rollout. Then check each serving replica's metadata with the guide's `get_inconsistent_metadata` command.\n", countOf(hasura))
 	} else {
-		b.p("Start one Hasura replica first, wait for its readiness line, then restore its saved count (%d).\n", countOf(hasura))
-		b.p("```bash\nkubectl -n \"$NAMESPACE\" rollout status %s/\"$HASURA_DEPLOYMENT\" --timeout=60m\nkubectl -n \"$NAMESPACE\" logs %s/\"$HASURA_DEPLOYMENT\" -c \"$HASURA_CONTAINER\" | grep -E 'DBN_HASURA_READINESS|DBN-MIGRATE FAILED'\n```\n", kindOf(hasura), kindOf(hasura))
+		b.p("Start one Hasura replica first and wait for its readiness line. Then restore its saved count (%d) and run the same check again: every Hasura pod must show its own line.\n", countOf(hasura))
+		b.p("```bash\nkubectl -n \"$NAMESPACE\" rollout status %s/\"$HASURA_DEPLOYMENT\" --timeout=60m\n"+
+			"SEL=$(kubectl -n \"$NAMESPACE\" get %s/\"$HASURA_DEPLOYMENT\" -o go-template='{{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}')\n"+
+			"for p in $(kubectl -n \"$NAMESPACE\" get pods -l \"${SEL%%,}\" -o name); do\n"+
+			"  echo \"$p\"; kubectl -n \"$NAMESPACE\" logs \"$p\" -c \"$HASURA_CONTAINER\" | grep -E 'DBN_HASURA_READINESS|DBN-MIGRATE FAILED'\n"+
+			"done\n```\n", kindOf(hasura), kindOf(hasura))
 	}
 	b.p("Expected: `DBN_HASURA_READINESS` with `\"status\":\"ready\"` or `\"degraded\"`. Anything else: stop and read the guide's \"If something goes wrong\".\n")
 	next("Run the held data updates", "6. Run the held data updates")
@@ -561,7 +582,8 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		b.p("Rows named Other run a Databrain image the check does not know. Ask your Databrain contact which 2.0 image they take before the window.\n")
 	}
 	next("Check it yourself, then reopen", "7. Check it yourself and 8. Check your embed")
-	b.p("Check readiness, sign-in, a dashboard, an embed and an export. Put the 2.0 values in your Git repo or pipeline before you resume Argo CD or Flux, with `spec.suspend: false` again for the CronJobs listed in `cronjobs-active-1.2.txt`, or the controller suspends them again. Then reopen traffic and resume scheduled reports.\n")
+	b.p("Check readiness, sign-in, a dashboard, an embed and an export. Put the 2.0 values in your Git repo or pipeline before you resume Argo CD or Flux, with `spec.suspend: false` again for the CronJobs listed in `cronjobs-active-1.2.txt`, or the controller suspends them again. Then reopen traffic. Put the autoscalers back from `hpa-1.2-saved.yaml` (or remove the KEDA pause annotation), " +
+		"and set `IS_ENABLE_SCHEDULE_REPORT` on the backend and the workers back to its value from before the window.\n")
 	if len(crons) > 0 {
 		b.p("Resume only the CronJobs that ran before the window, once their 2.0 image is in place:\n")
 		b.p("```bash\nwhile read -r cj; do\n  kubectl -n \"$NAMESPACE\" patch cronjob \"$cj\" -p '{\"spec\":{\"suspend\":false}}'\ndone < cronjobs-active-1.2.txt\n```\n")
@@ -572,9 +594,9 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		if in.Helm != nil {
 			ver = in.Helm.ChartVersion
 		}
-		b.p("Stop 2.0, restore the backups into fresh databases, point `values-1.2-saved.yaml` at them and apply it with chart version `%s`, hooks off, all at 0. Start Hasura first, check it, then restore the other counts in the order above.\n", ver)
+		b.p("Stop 2.0, restore the backups into fresh databases, point `values-1.2-saved.yaml` at them and apply it with chart version `%s`, hooks off, all at 0. Start Hasura first, check it, then restore the other counts in the order above, and put the autoscalers back from `hpa-1.2-saved.yaml`.\n", ver)
 	} else {
-		b.p("Stop 2.0, restore the backups into fresh databases, point your saved 1.2.x manifests at them and apply at 0. Start Hasura first, check it, then restore the other counts in the order above.\n")
+		b.p("Stop 2.0, restore the backups into fresh databases, point your saved 1.2.x manifests at them and apply at 0. Start Hasura first, check it, then restore the other counts in the order above, and put the autoscalers back from `hpa-1.2-saved.yaml`.\n")
 	}
 }
 
@@ -599,7 +621,11 @@ func writeECS(b *builder, in *install) {
 	b.p("")
 	b.p("### Before the window (the site stays up)\n")
 	b.p("**1. Run preflight as a standalone task** (guide: 3. Check your settings with the 2.0 image). Register a candidate backend revision with `%s`, run it with the command override `[\"node\", \"dist/preflight.js\"]`, and read its log.\n", img20(firstOf(in, "express"), "public.ecr.aws/databrain/dbn-express-multix:"+Target, ""))
-	b.p("**2. Register a 2.0 revision for each service** with the images in the table above. Keep environment, secrets and roles.\n")
+	b.p("**2. Register a 2.0 revision for each service** with the images in the table above. Keep environment, secrets and roles, "+
+		"with one change: `IS_ENABLE_SCHEDULE_REPORT=pause` on the backend and on every scheduled-report worker, so 2.0 sends no report before you check it. "+
+		"Today the backend has it %s. Register one more backend (and worker) revision with today's value, for after the checks.\n", reportsNow(in))
+	b.p("On Postgres, Hasura opens its port only after the migrations. If `$HASURA_SERVICE` sits behind a load balancer, plan `--health-check-grace-period-seconds 1800` for its first start. " +
+		"If its 2.0 revision has a container health check, set `startPeriod` to 300 (the ECS maximum), or remove the check for this start and put it back after the readiness line (guide: Start Hasura, then the other services).\n")
 	if hasura != nil && hasura.ExecEnabled != nil && !*hasura.ExecEnabled {
 		b.p("**3. Turn on ECS Exec for `%s`.** The check found it off, and step 6 (held data updates) needs it. Give the Hasura task role Session Manager permissions.\n", hasura.Workload)
 	}
@@ -609,33 +635,62 @@ func writeECS(b *builder, in *install) {
 	b.p("Run it only for services that already have a scalable target. First save their current settings: " +
 		"`aws application-autoscaling describe-scalable-targets --region \"$AWS_REGION\" --service-namespace ecs > scaling-1.2-saved.json`. " +
 		"After the checks at the end, set each target's `SuspendedState` back to the saved values, not to `false`.\n")
-	b.p("**Stop every service** (guide: Stop all Databrain services):\n")
+	b.p("**Stop every service** (guide: Stop all Databrain services). First save the IDs of the tasks running now, so you can prove each one stopped:\n")
 	b.p("```bash")
+	var names []string
 	for _, s := range workloads(in) {
-		b.p("aws ecs update-service --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service %s --desired-count 0", shq(s.Workload))
+		names = append(names, shq(s.Workload))
 	}
+	b.p("for s in %s; do\n  aws ecs list-tasks --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service-name \"$s\" --query 'taskArns' --output text\ndone | tr '\\t' '\\n' | grep . > tasks-1.2-saved.txt", strings.Join(names, " "))
+	for _, n := range names {
+		b.p("aws ecs update-service --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service %s --desired-count 0", n)
+	}
+	b.p("# wait until every saved task is STOPPED (100 at a time)")
+	b.p("xargs -r -n 100 aws ecs wait tasks-stopped --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --tasks < tasks-1.2-saved.txt")
+	b.p("# then list what still runs in the cluster: standalone or scheduled Databrain tasks show a group that is not service:...")
+	b.p("TASKS=$(aws ecs list-tasks --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --query 'taskArns' --output text)")
+	b.p("[ -n \"$TASKS\" ] && aws ecs describe-tasks --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --tasks $TASKS \\\n  --query 'tasks[].[group,lastStatus,taskDefinitionArn]' --output table")
 	b.p("```\n")
-	b.p("Wait until desired, running and pending counts are all 0. Then back up the databases and test the restore (guide: Back up and test the restore).\n")
+	b.p("Stop any standalone Databrain task in that list (`aws ecs stop-task`) and disable the EventBridge rule or schedule that starts it. " +
+		"Continue only when no Databrain task runs. Then back up the databases and test the restore (guide: Back up and test the restore). ")
+	confirmDB(b, in)
 	b.p("**Set each service to its 2.0 revision at 0**, Hasura included, then start one Hasura task and read its `DBN_HASURA_READINESS` line (guide: Start Hasura, then the other services).\n")
-	b.p("```bash\naws ecs update-service --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service \"$HASURA_SERVICE\" --desired-count 1\n```\n")
+	b.p("```bash\naws ecs update-service --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service \"$HASURA_SERVICE\" --desired-count 1\n" +
+		"# add --health-check-grace-period-seconds 1800 to the line above if Hasura sits behind a load balancer\n```\n")
 	b.p("**Run the held data updates** through ECS Exec in that Hasura task (guide: 6. Run the held data updates), before you start the backend:\n")
 	b.p("```bash\nTASK=$(aws ecs list-tasks --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service-name \"$HASURA_SERVICE\" --query 'taskArns[0]' --output text)\n" +
 		"aws ecs execute-command --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --task \"$TASK\" --container \"$HASURA_CONTAINER\" \\\n  --interactive --command \"dbn-backfill list\"\n```\n")
 	b.p("For each job in the `run` group: run `dbn-backfill <job>` the same way to preview it, then `dbn-backfill <job> --apply`. Run `dbn-backfill list` again: the `run` group must show no rows left.\n")
-	b.p("**Restore the counts in this order**, checking backend `/health/ready` before Forecast and the App:\n")
-	b.p("```bash")
-	for _, comp := range append(append([]string{"hasura"}, startOrder...), "other") {
-		for _, s := range workloads(in) {
-			if s.Component == comp {
-				b.p("aws ecs update-service --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service %s --desired-count %d", shq(s.Workload), s.Replicas)
+	b.p("**Restore the counts in stages.** Run one block at a time, and pass its check before the next block:\n")
+	stages := []struct {
+		comps []string
+		check string
+	}{
+		{[]string{"hasura"}, "Every new Hasura task logs its own `DBN_HASURA_READINESS` line (`ready` or `degraded`) in CloudWatch."},
+		{[]string{"express"}, "The backend's `/health/ready` at its private address answers `200`."},
+		{append(append([]string{}, startOrder[1:]...), "other"), "Each service shows its tasks running."},
+	}
+	for _, st := range stages {
+		var lines, ids []string
+		for _, comp := range st.comps {
+			for _, s := range workloads(in) {
+				if s.Component == comp {
+					lines = append(lines, fmt.Sprintf("aws ecs update-service --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service %s --desired-count %d", shq(s.Workload), s.Replicas))
+					ids = append(ids, shq(s.Workload))
+				}
 			}
 		}
+		if len(lines) == 0 {
+			continue
+		}
+		b.p("```bash\n%s\naws ecs wait services-stable --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --services %s\n```\n", strings.Join(lines, "\n"), strings.Join(ids, " "))
+		b.p("Check: %s\n", st.check)
 	}
-	b.p("```\n")
 	if hasComponent(in, "other") {
 		b.p("Services named Other in the table run a Databrain image the check does not know. Ask your Databrain contact which 2.0 image they take before the window.\n")
 	}
 	b.p("Then check it yourself and the embed (guide steps 7 and 8), put the 2.0 task definitions in your Terraform or pipeline, and reopen traffic. " +
+		"Then move the backend (and workers) to the revision with today's `IS_ENABLE_SCHEDULE_REPORT` value, and set the autoscaling back from `scaling-1.2-saved.json`. " +
 		"Way back: the saved task definitions above, on restored databases (guide: Roll back).\n")
 }
 
@@ -762,7 +817,31 @@ func servingOf(in *install, comps ...string) *probe.Service {
 // the install stopped.
 func unsure(in *install, r *rep) []string {
 	var out []string
+	if hn, cn := hasuraDBName(in), dbNameFrom(r); hn != "" && !strings.HasPrefix(cn, "<") && hn != cn {
+		out = append(out, fmt.Sprintf("The check read the database `%s`, but Hasura uses `%s`. Run the check again with Hasura's database in `DATABRAIN_CHECK_DB_URL`.", cn, hn))
+	}
 	if in.Platform != "kubernetes" && in.Platform != "ecs" {
+		var old, newer bool
+		hasuras := 0
+		for _, s := range in.Services {
+			if s.Component == "other" || s.Component == "hasura-cdb-migration" {
+				continue
+			}
+			if s.Component == "hasura" || s.Component == "hasura-cdb" {
+				hasuras++
+			}
+			if v, ok := checks.ParseVer(s.Tag); ok && v.Major >= 2 {
+				newer = true
+			} else {
+				old = true
+			}
+		}
+		if old && newer {
+			out = append(out, "Some Databrain containers already run 2.x and some run 1.x.")
+		}
+		if hasuras != 1 {
+			out = append(out, fmt.Sprintf("The check found %d Hasura containers in this Compose project; the runbook needs exactly one.", hasuras))
+		}
 		if h := servingOf(in, "hasura", "hasura-cdb"); h != nil {
 			eng := engineOf(r)
 			if (eng == "postgres" && h.Component == "hasura-cdb") || (eng == "cockroach" && h.Component == "hasura") {
@@ -1024,3 +1103,39 @@ func uniq(in []string) []string {
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// hasuraDBName is the database named in the serving Hasura's HASURA_GRAPHQL_DATABASE_URL,
+// or "" when the check could not read it (for example when it comes from a Secret).
+func hasuraDBName(in *install) string {
+	h := servingOf(in, "hasura", "hasura-cdb")
+	if h == nil {
+		return ""
+	}
+	u, err := url.Parse(h.EnvSafe["HASURA_GRAPHQL_DATABASE_URL"])
+	if err != nil || u.Scheme == "" {
+		return ""
+	}
+	if q := u.Query(); q.Get("dbname") != "" || q.Get("database") != "" {
+		return ""
+	}
+	return strings.Trim(u.Path, "/")
+}
+
+// confirmDB asks the operator to check the backup target when the report cannot
+// show that the checked database is the one Hasura uses.
+func confirmDB(b *builder, in *install) {
+	if hasuraDBName(in) != "" && hasuraDBName(in) == in.DBName {
+		return
+	}
+	b.p("First confirm that `%s` is the database in Hasura's `HASURA_GRAPHQL_DATABASE_URL`. The check could not read that setting, so it cannot prove they match. Back up the database Hasura uses.\n", in.DBName)
+}
+
+// reportsNow is today's IS_ENABLE_SCHEDULE_REPORT on the backend, for the way back to it.
+func reportsNow(in *install) string {
+	if be := servingOf(in, "express"); be != nil {
+		if v := be.EnvSafe["IS_ENABLE_SCHEDULE_REPORT"]; v != "" {
+			return "`" + v + "`"
+		}
+	}
+	return "not set"
+}
