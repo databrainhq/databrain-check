@@ -64,6 +64,12 @@ type install struct {
 	Cockroach       bool
 	Helm            *probe.HelmRelease
 	Release         string
+	// Releases lists every Helm release that owns a workload here. More than one,
+	// or a mix of Helm and plain workloads, gets no generated commands.
+	Releases []string
+	Mixed    bool
+	DBName   string
+	Region   string
 }
 
 // FromJSON writes the runbook for a report.json made by the upgrade mode.
@@ -85,10 +91,30 @@ func FromJSON(b []byte) (string, error) {
 	if c := r.find("platform.helm"); c != nil && len(c.Data) > 0 {
 		_ = json.Unmarshal(c.Data, &helm)
 	}
+	for _, s := range svcs {
+		if (s.Platform == "kubernetes" && s.Kind == "") || (s.Platform == "ecs" && s.TaskDefinition == "") {
+			return "", fmt.Errorf("this report was made by an older databrain-check that does not record workload names. " +
+				"Run the latest version again (npx @databrainhq/check@latest upgrade) and use its report")
+		}
+	}
 	b2 := &builder{}
 	writeHeader(b2, &r)
 	writeFixFirst(b2, &r)
 	installs := group(svcs, helm, &r)
+	for _, in := range installs {
+		in.DBName = "<app database of this install>"
+		if len(installs) == 1 {
+			in.DBName = dbNameFrom(&r)
+		}
+		for _, s := range in.Services {
+			if parts := strings.Split(s.TaskDefinition, ":"); in.Region == "" && len(parts) > 3 && strings.HasPrefix(s.TaskDefinition, "arn:") {
+				in.Region = parts[3]
+			}
+		}
+		if in.Platform == "ecs" && in.Region == "" {
+			in.Region = r.Options["region"]
+		}
+	}
 	if len(installs) == 0 {
 		b2.p("## 2. Your install\n")
 		b2.p("The check found no Databrain services from the machine it ran on, so this runbook cannot name your services. "+
@@ -195,23 +221,26 @@ func group(svcs []probe.Service, helm []probe.HelmRelease, r *rep) []*install {
 		if dbIsCockroach && len(byKey) == 1 {
 			in.Cockroach = true
 		}
-		releases := map[string]int{}
+		releases := map[string]bool{}
+		plain := false
 		for _, s := range in.Services {
 			if s.Release != "" {
-				releases[s.Release]++
+				releases[s.Release] = true
+			} else if s.Platform == "kubernetes" {
+				plain = true
 			}
 		}
-		best := ""
-		for name, n := range releases {
-			if n > releases[best] || (n == releases[best] && name < best) {
-				best = name
-			}
+		for name := range releases {
+			in.Releases = append(in.Releases, name)
 		}
-		in.Release = best
-		for i := range helm {
-			if helm[i].Namespace == in.Group && (helm[i].Name == best || (best == "" && len(helm) == 1)) {
-				in.Helm = &helm[i]
-				in.Release = helm[i].Name
+		sort.Strings(in.Releases)
+		in.Mixed = len(in.Releases) > 1 || (len(in.Releases) == 1 && plain)
+		if len(in.Releases) == 1 && !in.Mixed {
+			in.Release = in.Releases[0]
+			for i := range helm {
+				if helm[i].Namespace == in.Group && helm[i].Name == in.Release {
+					in.Helm = &helm[i]
+				}
 			}
 		}
 		out = append(out, in)
@@ -272,7 +301,9 @@ func writeInstall(b *builder, r *rep, in *install, n int, many bool) {
 		b.p("| Databrain today | %s |", oneLine(c.Detail))
 	}
 	if in.Platform == "kubernetes" {
-		if in.Helm != nil {
+		if in.Mixed {
+			b.p("| Helm release | more than one owner: %s%s |", "`"+strings.Join(in.Releases, "`, `")+"`", map[bool]string{true: ", and plain manifests", false: ""}[len(in.Releases) == 1])
+		} else if in.Helm != nil {
 			b.p("| Helm release | `%s`, chart `%s` version `%s` |", in.Helm.Name, in.Helm.Chart, in.Helm.ChartVersion)
 		} else if in.Release != "" {
 			b.p("| Helm release | `%s` (chart and version not read: run the check where `helm` can read the release) |", in.Release)
@@ -292,13 +323,14 @@ func writeInstall(b *builder, r *rep, in *install, n int, many bool) {
 	b.p("| Service | Workload | Count today | Image today | Image for %s |\n|---|---|---|---|---|", Target)
 	var mirrors []string
 	for _, s := range sorted(in.Services) {
-		b.p("| %s | `%s` | %d | `%s:%s` | `%s` |", componentName[s.Component], workloadLabel(s), s.Replicas, s.Image, s.Tag, image20(s))
+		s := s
+		b.p("| %s | `%s` | %d | `%s:%s` | `%s` |", componentName[s.Component], workloadLabel(s), s.Replicas, s.Image, s.Tag, img20(&s, "", ""))
 		if m := mirror(s); m != "" {
 			mirrors = append(mirrors, fmt.Sprintf("`%s` to `%s`", image20(s), m))
 		}
 	}
 	if in.Cockroach && !hasComponent(in, "hasura-cdb-migration") {
-		b.p("| CockroachDB migration | a new Job | 1 | none | `public.ecr.aws/databrain/dbn-hasura-cdb-migration:%s` |", Target)
+		b.p("| CockroachDB migration | a new Job | 1 | none | `%s` |", migrationImage(in))
 		if m := mirror(migrationLike(in)); m != "" {
 			mirrors = append(mirrors, fmt.Sprintf("`public.ecr.aws/databrain/dbn-hasura-cdb-migration:%s` to `%s`", Target, m))
 		}
@@ -316,8 +348,17 @@ func writeInstall(b *builder, r *rep, in *install, n int, many bool) {
 		b.p("")
 	}
 	switch {
+	case in.Platform == "docker" && !in.Cockroach && composeDir(in) == "" && in.Group == "(no compose project)":
+		b.p("### Your steps\n")
+		b.p("These containers do not belong to a Docker Compose project, so the `databrain` command cannot upgrade them. " +
+			"Send this runbook and report.json to your Databrain contact and book a time: we write the steps for how you start them.\n")
 	case in.Platform == "docker" && !in.Cockroach:
 		writeCompose(b, in)
+	case in.Platform == "kubernetes" && in.Mixed:
+		b.p("### Your steps\n")
+		b.p("More than one owner deploys these workloads (%s). A single generated upgrade could leave some of them stopped. "+
+			"Send this runbook and report.json to your Databrain contact and book a time: we write the steps for each owner with you.\n",
+			strings.Join(in.Releases, ", ")+map[bool]string{true: " and plain manifests", false: ""}[len(in.Releases) == 1])
 	case in.Platform == "kubernetes":
 		writeKubernetes(b, r, in)
 	case in.Platform == "ecs" && !in.Cockroach:
@@ -365,6 +406,8 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	}
 	if hasura != nil {
 		b.p("HASURA_DEPLOYMENT=%s\nHASURA_CONTAINER=%s", shq(hasura.Workload), shq(hasura.Container))
+	} else {
+		b.p("HASURA_DEPLOYMENT='<your Hasura deployment>'   # the check did not find it\nHASURA_CONTAINER='<its container>'")
 	}
 	b.p("```\n")
 
@@ -376,7 +419,7 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	b.p("```yaml\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: databrain-preflight-20\n  namespace: %s\nspec:\n  backoffLimit: 0\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: preflight\n          image: %s\n          command: [\"node\", \"dist/preflight.js\"]\n          # Add the backend's env and envFrom here.\n```\n",
 		ns, img20(backend, "public.ecr.aws/databrain/dbn-express-multix:"+Target, ""))
 	b.p("Continue when its log ends with `PREFLIGHT OK`. Fix each `PREFLIGHT FAIL <NAME>` and run it again.\n")
-	if c := r.find("platform.facts"); c != nil && strings.Contains(c.Detail, "ingresses in "+ns+"=") {
+	if n := ingressCount(r, ns); n > 0 {
 		next("Route the new paths in your ingress", "4. Route the new paths (own ingress only)")
 		b.p("The check found ingress objects in `%s`. Add the 2.0 paths before the window.\n", ns)
 	}
@@ -392,8 +435,11 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	if in.Release != "" {
 		lead = "Make `values-2.0-stopped.yaml` from the saved values"
 	}
-	b.WriteString(lead + ": every Databrain workload at 0 replicas, `strategy.type: Recreate`, " +
+	b.WriteString(lead + ": every Databrain workload at 0 replicas, Deployments with `strategy.type: Recreate`, " +
 		"the 2.0 images in the table above, and the 2.0 settings (guide: Settings).")
+	if hasKind(in, "statefulset") {
+		b.WriteString(" StatefulSets have no `Recreate`: keep their `updateStrategy`. They stay at 0 until you start them, so no old pod runs beside a new one.")
+	}
 	if !in.Cockroach {
 		b.p(" Add a startup probe to Hasura: it opens its port only after the migrations.\n")
 		b.p("```yaml\nstartupProbe:\n  httpGet:\n    path: /healthz\n    port: 8082                   # your HASURA_GRAPHQL_SERVER_PORT\n  periodSeconds: 10\n  failureThreshold: 180          # 30 minutes for the first start\n```\n")
@@ -414,6 +460,14 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 			crons = append(crons, w)
 		}
 	}
+	if len(crons) > 0 {
+		var names []string
+		for _, c := range crons {
+			names = append(names, shq(c.Workload))
+		}
+		b.p("# save which CronJobs run today, so you resume only those")
+		b.p("kubectl -n \"$NAMESPACE\" get cronjob %s -o custom-columns=NAME:.metadata.name,SUSPEND:.spec.suspend --no-headers \\\n  | awk '$2 != \"true\" {print $1}' > cronjobs-active-1.2.txt", strings.Join(names, " "))
+	}
 	for _, c := range crons {
 		b.p("kubectl -n \"$NAMESPACE\" patch cronjob %s -p '{\"spec\":{\"suspend\":true}}'", shq(c.Workload))
 	}
@@ -421,9 +475,9 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	b.p("Wait until every old Databrain pod is gone, terminating pods too. Keep the database pods running. Suspend any other Job or hook that can start old code.\n")
 	next("Back up and test the restore", "5. Back up and test the restore")
 	if in.Cockroach {
-		dbName := dbNameFrom(r)
+		id := sqlIdent(in.DBName)
 		b.p("Run the two CockroachDB migration checks again, save the table list and `count(*)` per table, then:\n")
-		b.p("```sql\nBACKUP DATABASE %s INTO 's3://<bucket>/dbn-pre-2.0?AUTH=implicit';\nRESTORE DATABASE %s FROM LATEST IN 's3://<bucket>/dbn-pre-2.0?AUTH=implicit'\n  WITH new_db_name = '%s_backup_check';\n```\n", dbName, dbName, dbName)
+		b.p("```sql\nBACKUP DATABASE %s INTO 's3://<bucket>/dbn-pre-2.0?AUTH=implicit';\nRESTORE DATABASE %s FROM LATEST IN 's3://<bucket>/dbn-pre-2.0?AUTH=implicit'\n  WITH new_db_name = '%s_backup_check';\n```\n", id, id, in.DBName)
 		b.p("Wait for both jobs to report `succeeded` and compare the counts on the restored copy. Back up the Hasura metadata Postgres (and Keycloak's database, if separate) with the guide's Postgres steps.\n")
 	} else {
 		b.p("Back up the app database, the Hasura metadata database (if separate) and Keycloak's database (if separate). Use the guide's Postgres steps: the backup is proved only after a test restore matches the saved counts.\n")
@@ -440,7 +494,7 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		next("Run the CockroachDB migration Job", "CockroachDB migration Job")
 		b.p("Copy `env` and `envFrom` from the serving Hasura%s: app database, metadata Postgres, admin and JWT secrets, action URLs.\n", ifName(firstOf(in, "hasura-cdb"), " `%s`"))
 		b.p("```yaml\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: databrain-migrate-20\n  namespace: %s\nspec:\n  parallelism: 1\n  completions: 1\n  backoffLimit: 0\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: migrate\n          image: %s\n          # Add your env and envFrom entries here.\n```\n",
-			ns, img20(firstOf(in, "hasura-cdb-migration", "hasura-cdb"), "", "hasura-cdb-migration"))
+			ns, migrationImage(in))
 		b.p("```bash\nMIGRATION_JOB_FILE=databrain-migrate-20.yaml\nMIGRATION_JOB=databrain-migrate-20\nkubectl -n \"$NAMESPACE\" apply -f \"$MIGRATION_JOB_FILE\"\nkubectl -n \"$NAMESPACE\" wait --for=condition=complete job/\"$MIGRATION_JOB\" --timeout=60m\nkubectl -n \"$NAMESPACE\" logs job/\"$MIGRATION_JOB\"\n```\n")
 		b.p("The Job must complete with `DBN_HASURA_READINESS` `ready` or `degraded`. If it fails, keep everything stopped and send the first `DBN-MIGRATE FAILED: <reason>` line to Databrain support.\n")
 	}
@@ -465,7 +519,7 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 	b.p("Restore each count through your values (hooks still off). Start Keycloak first if you run it. Check the backend's `/health/ready` at its private address before you start Forecast or the App.\n")
 	b.p("| Order | Service | Workload | Count to restore |\n|---|---|---|---|")
 	order := 0
-	for _, comp := range startOrder {
+	for _, comp := range append(startOrder, "other") {
 		for _, s := range workloads(in) {
 			if s.Component == comp && s.Kind != "cronjob" && s.Kind != "job" {
 				order++
@@ -474,19 +528,22 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 		}
 	}
 	b.p("")
+	if hasComponent(in, "other") {
+		b.p("Rows named Other run a Databrain image the check does not know. Ask your Databrain contact which 2.0 image they take before the window.\n")
+	}
 	next("Check it yourself, then reopen", "7. Check it yourself and 8. Check your embed")
 	b.p("Check readiness, sign-in, a dashboard, an embed and an export. Put the 2.0 values in your Git repo or pipeline before you resume Argo CD or Flux. Then reopen traffic and resume scheduled reports.\n")
 	if len(crons) > 0 {
-		b.p("Resume the CronJobs you suspended, once their 2.0 image is in place:\n")
-		b.p("```bash")
-		for _, c := range crons {
-			b.p("kubectl -n \"$NAMESPACE\" patch cronjob %s -p '{\"spec\":{\"suspend\":false}}'", shq(c.Workload))
-		}
-		b.p("```\n")
+		b.p("Resume only the CronJobs that ran before the window, once their 2.0 image is in place:\n")
+		b.p("```bash\nwhile read -r cj; do\n  kubectl -n \"$NAMESPACE\" patch cronjob \"$cj\" -p '{\"spec\":{\"suspend\":false}}'\ndone < cronjobs-active-1.2.txt\n```\n")
 	}
 	b.p("### Way back (guide: Roll back)\n")
-	if in.Helm != nil {
-		b.p("Stop 2.0, restore the backups into fresh databases, point `values-1.2-saved.yaml` at them and apply it with chart version `%s`, hooks off, all at 0. Start Hasura first, check it, then restore the other counts in the order above.\n", in.Helm.ChartVersion)
+	if in.Release != "" {
+		ver := "<the chart version you ran before>"
+		if in.Helm != nil {
+			ver = in.Helm.ChartVersion
+		}
+		b.p("Stop 2.0, restore the backups into fresh databases, point `values-1.2-saved.yaml` at them and apply it with chart version `%s`, hooks off, all at 0. Start Hasura first, check it, then restore the other counts in the order above.\n", ver)
 	} else {
 		b.p("Stop 2.0, restore the backups into fresh databases, point your saved 1.2.x manifests at them and apply at 0. Start Hasura first, check it, then restore the other counts in the order above.\n")
 	}
@@ -495,9 +552,15 @@ func writeKubernetes(b *builder, r *rep, in *install) {
 func writeECS(b *builder, in *install) {
 	hasura := firstOf(in, "hasura")
 	b.p("### Your names\n")
-	b.p("```bash\nECS_CLUSTER=%s", shq(in.Group))
+	region := in.Region
+	if region == "" {
+		region = "<your AWS region>"
+	}
+	b.p("```bash\nECS_CLUSTER=%s\nAWS_REGION=%s", shq(in.Group), shq(region))
 	if hasura != nil {
 		b.p("HASURA_SERVICE=%s\nHASURA_CONTAINER=%s", shq(hasura.Workload), shq(hasura.Container))
+	} else {
+		b.p("HASURA_SERVICE='<your Hasura service>'   # the check did not find it\nHASURA_CONTAINER='<its container>'")
 	}
 	b.p("```\n")
 	b.p("| Service | Task definition today | Desired count today |\n|---|---|---|")
@@ -515,22 +578,29 @@ func writeECS(b *builder, in *install) {
 	b.p("**Stop every service** (guide: Stop all Databrain services):\n")
 	b.p("```bash")
 	for _, s := range workloads(in) {
-		b.p("aws ecs update-service --cluster \"$ECS_CLUSTER\" --service %s --desired-count 0", shq(s.Workload))
+		b.p("aws ecs update-service --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service %s --desired-count 0", shq(s.Workload))
 	}
 	b.p("```\n")
 	b.p("Wait until desired, running and pending counts are all 0. Then back up the databases and test the restore (guide: Back up and test the restore).\n")
-	b.p("**Set each service to its 2.0 revision at 0**, Hasura included, then start one Hasura task and read its `DBN_HASURA_READINESS` line (guide: Start Hasura, then the other services). " +
-		"Run the held data updates through ECS Exec in the Hasura container: `dbn-backfill list` (guide step 6).\n")
+	b.p("**Set each service to its 2.0 revision at 0**, Hasura included, then start one Hasura task and read its `DBN_HASURA_READINESS` line (guide: Start Hasura, then the other services).\n")
+	b.p("```bash\naws ecs update-service --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service \"$HASURA_SERVICE\" --desired-count 1\n```\n")
+	b.p("**Run the held data updates** through ECS Exec in that Hasura task (guide: 6. Run the held data updates), before you start the backend:\n")
+	b.p("```bash\nTASK=$(aws ecs list-tasks --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service-name \"$HASURA_SERVICE\" --query 'taskArns[0]' --output text)\n" +
+		"aws ecs execute-command --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --task \"$TASK\" --container \"$HASURA_CONTAINER\" \\\n  --interactive --command \"dbn-backfill list\"\n```\n")
+	b.p("For each job in the `run` group: run `dbn-backfill <job>` the same way to preview it, then `dbn-backfill <job> --apply`. Run `dbn-backfill list` again: the `run` group must show no rows left.\n")
 	b.p("**Restore the counts in this order**, checking backend `/health/ready` before Forecast and the App:\n")
 	b.p("```bash")
-	for _, comp := range append([]string{"hasura"}, startOrder...) {
+	for _, comp := range append(append([]string{"hasura"}, startOrder...), "other") {
 		for _, s := range workloads(in) {
 			if s.Component == comp {
-				b.p("aws ecs update-service --cluster \"$ECS_CLUSTER\" --service %s --desired-count %d", shq(s.Workload), s.Replicas)
+				b.p("aws ecs update-service --region \"$AWS_REGION\" --cluster \"$ECS_CLUSTER\" --service %s --desired-count %d", shq(s.Workload), s.Replicas)
 			}
 		}
 	}
 	b.p("```\n")
+	if hasComponent(in, "other") {
+		b.p("Services named Other in the table run a Databrain image the check does not know. Ask your Databrain contact which 2.0 image they take before the window.\n")
+	}
 	b.p("Then check it yourself and the embed (guide steps 7 and 8), put the 2.0 task definitions in your Terraform or pipeline, and reopen traffic. " +
 		"Way back: the saved task definitions above, on restored databases (guide: Roll back).\n")
 }
@@ -601,6 +671,47 @@ func firstOf(in *install, comps ...string) *probe.Service {
 }
 
 func hasComponent(in *install, c string) bool { return firstOf(in, c) != nil }
+
+func hasKind(in *install, kind string) bool {
+	for _, s := range in.Services {
+		if s.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// migrationImage is the CockroachDB migration Job image, in the customer's
+// registry when the serving Hasura comes from one.
+func migrationImage(in *install) string {
+	return img20(firstOf(in, "hasura-cdb-migration", "hasura-cdb"), "public.ecr.aws/databrain/dbn-hasura-cdb-migration:"+Target, "hasura-cdb-migration")
+}
+
+// ingressCount is the number of ingress objects the check found in a namespace.
+func ingressCount(r *rep, ns string) int {
+	c := r.find("platform.facts")
+	if c == nil || len(c.Data) == 0 {
+		return 0
+	}
+	var facts map[string]string
+	if json.Unmarshal(c.Data, &facts) != nil {
+		return 0
+	}
+	n := 0
+	fmt.Sscan(facts["kubernetes ingresses in "+ns], &n)
+	return n
+}
+
+// sqlIdent quotes a database name for SQL, leaving a <placeholder> as it is.
+func sqlIdent(name string) string {
+	if strings.HasPrefix(name, "<") {
+		return name
+	}
+	if strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789_") == "" && name != "" {
+		return name
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
 
 // migrationLike is the serving Hasura with its component set to the migration Job,
 // so the Job image lands in the same registry.
