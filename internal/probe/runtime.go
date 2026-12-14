@@ -26,6 +26,30 @@ type Service struct {
 	Replicas  int               `json:"replicas"`            //
 	EnvNames  []string          `json:"envNames"`            // names only
 	EnvSafe   map[string]string `json:"envValues,omitempty"` // only the non-secret settings below
+
+	// Where the service is defined, so a runbook can name it. None of these are secret.
+	Kind           string   `json:"kind,omitempty"`             // Kubernetes: deployment, statefulset, cronjob, job
+	Workload       string   `json:"workload,omitempty"`         // Kubernetes workload name
+	Container      string   `json:"container,omitempty"`        // container name inside the workload or task
+	Init           bool     `json:"init,omitempty"`             // a Kubernetes init container, not a serving one
+	Release        string   `json:"release,omitempty"`          // Helm release that manages the workload
+	ReleaseNS      string   `json:"releaseNamespace,omitempty"` // namespace that stores that release, when the annotation names one
+	ComposeService string   `json:"composeService,omitempty"`   // Compose service name
+	ComposeDir     string   `json:"composeDir,omitempty"`       // folder Compose runs in
+	ComposeFiles   []string `json:"composeFiles,omitempty"`     // Compose files, in order
+	TaskDefinition string   `json:"taskDefinition,omitempty"`   // ECS task definition ARN in use
+	ExecEnabled    *bool    `json:"execEnabled,omitempty"`      // ECS Exec on the service
+}
+
+// HelmRelease is one Helm release in a namespace that runs Databrain.
+type HelmRelease struct {
+	Name         string `json:"name"`
+	Namespace    string `json:"namespace"`
+	Chart        string `json:"chart"`        // chart name without the version
+	ChartVersion string `json:"chartVersion"` //
+	AppVersion   string `json:"appVersion,omitempty"`
+	Revision     string `json:"revision,omitempty"`
+	Status       string `json:"status,omitempty"`
 }
 
 // Only these settings are copied with their value. URLs lose any user and password.
@@ -123,9 +147,29 @@ func Docker(ctx context.Context) ([]Service, string, error) {
 			continue
 		}
 		group := "(no compose project)"
+		var composeSvc, composeDir string
+		var composeFiles []string
+		// docker ps joins labels with commas, and the config_files label holds a
+		// comma-separated list itself: a piece with no "=" continues the last label.
+		prev := ""
 		for _, l := range strings.Split(c.Labels, ",") {
-			if strings.HasPrefix(l, "com.docker.compose.project=") {
-				group = strings.TrimPrefix(l, "com.docker.compose.project=")
+			k, v, ok := strings.Cut(l, "=")
+			if !ok {
+				if prev == "com.docker.compose.project.config_files" && l != "" {
+					composeFiles = append(composeFiles, l)
+				}
+				continue
+			}
+			prev = k
+			switch k {
+			case "com.docker.compose.project":
+				group = v
+			case "com.docker.compose.service":
+				composeSvc = v
+			case "com.docker.compose.project.working_dir":
+				composeDir = v
+			case "com.docker.compose.project.config_files":
+				composeFiles = append(composeFiles, v)
 			}
 		}
 		env := map[string]string{}
@@ -137,7 +181,9 @@ func Docker(ctx context.Context) ([]Service, string, error) {
 				env[k] = v
 			}
 		}
-		svcs = append(svcs, newService("docker", group, c.Names, c.Image, 1, env))
+		s := newService("docker", group, c.Names, c.Image, 1, env)
+		s.ComposeService, s.ComposeDir, s.ComposeFiles = composeSvc, composeDir, composeFiles
+		svcs = append(svcs, s)
 	}
 	return svcs, info, nil
 }
@@ -181,8 +227,12 @@ func Kubernetes(ctx context.Context, namespace string) ([]Service, map[string]st
 	var list struct {
 		Items []struct {
 			Kind     string
-			Metadata struct{ Name, Namespace string }
-			Spec     struct {
+			Metadata struct {
+				Name, Namespace string
+				Labels          map[string]string `json:"labels"`
+				Annotations     map[string]string `json:"annotations"`
+			}
+			Spec struct {
 				Replicas *int `json:"replicas"`
 				Template struct {
 					Spec podSpec `json:"spec"`
@@ -211,7 +261,7 @@ func Kubernetes(ctx context.Context, namespace string) ([]Service, map[string]st
 		if it.Spec.Replicas != nil {
 			reps = *it.Spec.Replicas
 		}
-		for _, c := range append(ps.Containers, ps.InitContainers...) {
+		for i, c := range append(ps.Containers, ps.InitContainers...) {
 			if !IsDatabrainImage(c.Image) {
 				continue
 			}
@@ -219,7 +269,14 @@ func Kubernetes(ctx context.Context, namespace string) ([]Service, map[string]st
 			for _, e := range c.Env {
 				env[e.Name] = e.Value // valueFrom (secrets) stays empty
 			}
-			svcs = append(svcs, newService("kubernetes", it.Metadata.Namespace, strings.ToLower(it.Kind)+"/"+it.Metadata.Name+"/"+c.Name, c.Image, reps, env))
+			s := newService("kubernetes", it.Metadata.Namespace, strings.ToLower(it.Kind)+"/"+it.Metadata.Name+"/"+c.Name, c.Image, reps, env)
+			s.Kind, s.Workload, s.Container, s.Init = strings.ToLower(it.Kind), it.Metadata.Name, c.Name, i >= len(ps.Containers)
+			s.Release = it.Metadata.Annotations["meta.helm.sh/release-name"]
+			s.ReleaseNS = it.Metadata.Annotations["meta.helm.sh/release-namespace"]
+			if s.Release == "" && it.Metadata.Labels["app.kubernetes.io/managed-by"] == "Helm" {
+				s.Release = it.Metadata.Labels["app.kubernetes.io/instance"]
+			}
+			svcs = append(svcs, s)
 			nsSeen[it.Metadata.Namespace] = true
 		}
 	}
@@ -251,6 +308,7 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 		clusters = v.ClusterArns
 	}
 	var svcs []Service
+	var unread []string
 	for _, cl := range clusters {
 		out, err := aws("ecs", "list-services", "--cluster", cl)
 		if err != nil {
@@ -266,15 +324,22 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 			}
 			var ds struct {
 				Services []struct {
-					ServiceName    string
-					TaskDefinition string
-					DesiredCount   int
+					ServiceName          string
+					TaskDefinition       string
+					DesiredCount         int
+					EnableExecuteCommand bool
+					SchedulingStrategy   string
 				}
+				Failures []struct{ Arn, Reason string }
 			}
 			_ = json.Unmarshal(out, &ds)
+			for _, f := range ds.Failures {
+				unread = append(unread, last(f.Arn)+" ("+f.Reason+")")
+			}
 			for _, s := range ds.Services {
 				out, err := aws("ecs", "describe-task-definition", "--task-definition", s.TaskDefinition)
 				if err != nil {
+					unread = append(unread, s.ServiceName)
 					continue
 				}
 				var td struct {
@@ -298,10 +363,49 @@ func ECS(ctx context.Context, cluster, region string) ([]Service, error) {
 					for _, e := range c.Secrets {
 						env[e.Name] = ""
 					}
-					svcs = append(svcs, newService("ecs", last(cl), s.ServiceName+"/"+c.Name, c.Image, s.DesiredCount, env))
+					sv := newService("ecs", last(cl), s.ServiceName+"/"+c.Name, c.Image, s.DesiredCount, env)
+					exec := s.EnableExecuteCommand
+					sv.Workload, sv.Container, sv.TaskDefinition, sv.ExecEnabled = s.ServiceName, c.Name, s.TaskDefinition, &exec
+					if s.SchedulingStrategy == "DAEMON" {
+						sv.Kind = "daemon"
+					}
+					svcs = append(svcs, sv)
 				}
 			}
 		}
 	}
+	if len(unread) > 0 {
+		return svcs, fmt.Errorf("could not read these services or their task definitions: %s", strings.Join(unread, ", "))
+	}
 	return svcs, nil
+}
+
+var chartVersionRe = regexp.MustCompile(`^(.+)-(v?[0-9]+\.[0-9]+\.[0-9]+.*)$`)
+
+// HelmReleases lists the Helm releases in the given namespaces. It needs helm and
+// read access to the release Secrets; without either it returns nothing.
+func HelmReleases(ctx context.Context, namespaces []string) ([]HelmRelease, error) {
+	var all []HelmRelease
+	for _, ns := range namespaces {
+		out, err := run(ctx, "helm", "list", "-n", ns, "-o", "json")
+		if err != nil {
+			return all, err
+		}
+		var list []struct {
+			Name, Namespace, Revision, Status, Chart string
+			AppVersion                               string `json:"app_version"`
+		}
+		if err := json.Unmarshal(out, &list); err != nil {
+			return all, err
+		}
+		for _, h := range list {
+			name, ver := h.Chart, ""
+			if m := chartVersionRe.FindStringSubmatch(h.Chart); m != nil {
+				name, ver = m[1], m[2]
+			}
+			all = append(all, HelmRelease{Name: h.Name, Namespace: h.Namespace, Chart: name, ChartVersion: ver,
+				AppVersion: h.AppVersion, Revision: h.Revision, Status: h.Status})
+		}
+	}
+	return all, nil
 }

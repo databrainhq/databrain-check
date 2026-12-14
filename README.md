@@ -9,7 +9,8 @@ One read-only command that answers three questions about running [Databrain](htt
 | `prospect` | What does this data warehouse look like to Databrain? | A team trying Databrain, on a call with us |
 
 It writes two files: `report.html` (open it in a browser) and `report.json` (send it to us if you want to).
-Nothing leaves your machine unless you send it.
+`upgrade` also writes `runbook.md`: the 2.0 upgrade steps for your install only. Nothing leaves your machine
+unless you send it.
 
 ## What it never does
 
@@ -93,6 +94,18 @@ Everything in `install`, plus:
 - The pre-checks from the 2.0 upgrade guide, section "Before the window": duplicate API token names,
   column order on CockroachDB, the CockroachDB `read_committed` setting, copied client dashboards.
 - The migration version, object counts and database size, so we can plan the window with you.
+
+It then writes `runbook.md`: the 2.0 upgrade steps for the platform it found (Docker Compose, Kubernetes with
+or without Helm, Amazon ECS), filled in with your names. Your namespace, release, workloads and replica counts,
+your ECS services and task definitions, your Compose folder and files, and the 2.0 image for each service in
+your own registry. It starts with what to fix before the window, from the checks above. The upgrade guide is
+still the reference: where the two differ, follow the guide and tell us.
+
+To make the runbook again from a saved report, for example one a customer sent you:
+
+```sh
+databrain-check runbook report.json    # writes runbook.md next to report.json
+```
 
 ### `prospect`
 
