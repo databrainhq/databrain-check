@@ -108,7 +108,19 @@ func FromJSON(b []byte) (string, error) {
 		}
 	}
 	writeHeader(b2, &r)
-	writeFixFirst(b2, &r)
+	allOn2 := len(installs) > 0
+	for _, in := range installs {
+		allOn2 = allOn2 && alreadyOn2(in)
+	}
+	if allOn2 {
+		// An install already on 2.x has no window to plan: listing "fix before the
+		// window" items and the 2.0 preflight there reads as an upgrade to do.
+		b2.p("## 1. Already on Databrain 2.x\n")
+		b2.p("Every Databrain service the check found already runs 2.x, so there is no upgrade window to plan. " +
+			"The warnings in report.html still apply to the running install.\n")
+	} else {
+		writeFixFirst(b2, &r)
+	}
 	for _, in := range installs {
 		in.DBName = "<app database of this install>"
 		if len(installs) == 1 {
