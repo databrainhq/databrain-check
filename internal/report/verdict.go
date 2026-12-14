@@ -210,8 +210,11 @@ func (d dbState) missing(need, setURL string) (why, next []string) {
 // namespace or an ECS cluster.
 type install struct {
 	Platform, Group string
-	// DB is Hasura's database (host:port/name), when its URL settles it.
+	// DB is Hasura's database (host:port/name), when its URL settles it and
+	// every serving Hasura of the install names the same one.
 	DB string
+	// hasuraSeen and conflict track the serving Hasuras read so far.
+	hasuraSeen, conflict bool
 }
 
 // installsOf lists the installs in platform.found, sorted by platform and name.
@@ -238,9 +241,16 @@ func installsOf(found Check) []install {
 			keys = append(keys, k)
 		}
 		serving := !s.Init && s.Kind != "job" && s.Kind != "cronjob"
-		if (s.Component == "hasura" || s.Component == "hasura-cdb") && serving && in.DB == "" {
+		if (s.Component == "hasura" || s.Component == "hasura-cdb") && serving && !in.conflict {
+			db := ""
 			if ep, name, ok := DBEndpoint(s.Env["HASURA_GRAPHQL_DATABASE_URL"]); ok && ep != "" && name != "" {
-				in.DB = ep + "/" + name
+				db = ep + "/" + name
+			}
+			switch {
+			case !in.hasuraSeen:
+				in.DB, in.hasuraSeen = db, true
+			case db != in.DB: // two serving Hasuras on different (or unclear) databases: unproven
+				in.DB, in.conflict = "", true
 			}
 		}
 	}
@@ -282,7 +292,7 @@ func manyInstalls(ins []install, checked string, db dbState) string {
 
 // DBEndpoint reads the server (host:port) and database name from a Postgres or
 // CockroachDB URL. ok is false when the URL alone does not settle them: no host,
-// several hosts, or a query setting that picks another server, port or database
+// several hosts, no port, or a query setting that picks another server, port or database
 // (host, hostaddr, port, dbname, database, service, servicefile). The caller then
 // cannot prove two URLs reach the same database. name is still set when only the
 // server is unclear, so a different database name still shows.
@@ -304,11 +314,11 @@ func DBEndpoint(raw string) (endpoint, name string, ok bool) {
 	if !ok {
 		return "", name, false
 	}
-	// The check connects through pgx, which uses 5432 when the URL has no port,
-	// for cockroachdb:// URLs too (db.Open rewrites the scheme, not the port).
+	// Without a port in the URL, the client picks it (pgx and libpq read PGPORT,
+	// then use 5432), so the URL alone does not settle the server.
 	port := u.Port()
 	if port == "" {
-		port = "5432"
+		return "", name, false
 	}
 	return strings.ToLower(u.Hostname()) + ":" + port, name, true
 }

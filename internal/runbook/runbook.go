@@ -761,7 +761,9 @@ func writeECS(b *builder, r *rep, in *install) {
 	b.p("- EventBridge Scheduler: each line of `scheduler-1.2-enabled.txt` names a saved schedule file. Copy each file to a `scheduler-2.0-*.json` file, set its `TaskDefinitionArn` to the 2.0 revision, " +
 		"and apply the copy: `aws scheduler update-schedule --region \"$AWS_REGION\" --cli-input-json 'file://scheduler-2.0-<group>@<name>.json'`. Keep the saved 1.2 files for the way back.\n")
 	b.p("Way back: the saved task definitions above, on restored databases (guide: Roll back), with the Hasura grace period from `hasura-grace-1.2-saved.txt` " +
-		"and the autoscaling from `scaling-1.2-saved.json`. Point the rules back at the 1.2 task definitions, then turn on again only what the records list, from the saved files as they are:\n")
+		"and the autoscaling from `scaling-1.2-saved.json`. Point each rule back at its 1.2 targets from `rule-1.2-targets-<rule>.json` " +
+		"(`aws events put-targets --region \"$AWS_REGION\" --rule <rule> --cli-input-json file://rule-1.2-targets-<rule>.json`), " +
+		"then turn on again only what the records list, from the saved files as they are:\n")
 	b.p("```bash\n%s%s```\n", ecsRulesBack, ecsSchedulerBack)
 }
 
@@ -1081,7 +1083,9 @@ kubectl -n "$NAMESPACE" get hpa "$HPA" -o yaml > "hpa-$HPA.tmp" \
 // k8sPauseKEDA pauses one ScaledObject and records it, unless it was paused already.
 const k8sPauseKEDA = `kubectl -n "$NAMESPACE" get scaledobject -o yaml > scaledobjects-1.2-saved.yaml
 SO=<name>   # once for each ScaledObject to pause
-if [ "$(kubectl -n "$NAMESPACE" get scaledobject "$SO" -o jsonpath='{.metadata.annotations.autoscaling\.keda\.sh/paused}')" = true ]; then
+if ! paused=$(kubectl -n "$NAMESPACE" get scaledobject "$SO" -o jsonpath='{.metadata.annotations.autoscaling\.keda\.sh/paused}'); then
+  echo "STOP: could not read $SO (see the error above). Nothing was changed. Fix it and run this again."
+elif [ "$paused" = true ]; then
   echo "$SO is paused already: leave it"   # paused before the window, or by an earlier try (then the record has it)
 else
   { grep -qxF "$SO" keda-paused-by-upgrade.txt || echo "$SO" >> keda-paused-by-upgrade.txt; } \
@@ -1321,7 +1325,7 @@ names=$(aws events list-rule-names-by-target --region "$AWS_REGION" --target-arn
 printf '%s\n' "$names" | tr '\t' '\n' | grep -v '^$' > rules-on-cluster.tmp || true
 while read -r rule <&3; do
   state=$(aws events describe-rule --region "$AWS_REGION" --name "$rule" --query State --output text)
-  [ "$state" = ENABLED ] || continue   # a rule that is off starts nothing (one this block disabled is in the record)
+  [ "$state" = DISABLED ] && continue   # a rule that is off starts nothing (one this block disabled is in the record)
   aws events list-targets-by-rule --region "$AWS_REGION" --rule "$rule" \
     --query 'Targets[].[Arn, EcsParameters.TaskDefinitionArn]' --output text > targets.tmp
   mine=0 other=0
@@ -1330,7 +1334,13 @@ while read -r rule <&3; do
   done 4< targets.tmp
   [ "$mine" -gt 0 ] || continue
   grep -qxF "$rule" schedules-1.2-enabled.txt && continue
-  if [ "$other" -gt 0 ]; then echo "$rule" >> schedules-1.2-shared.txt; else echo "$rule" >> schedules-1.2-enabled.txt; fi
+  if [ "$other" -gt 0 ] || [ "$state" != ENABLED ]; then
+    echo "$rule ($state)" >> schedules-1.2-shared.txt   # other tasks, or an enabled state enable-rule cannot put back
+  else
+    # save its targets as they are now (the 1.2 task definitions), for the way back
+    aws events list-targets-by-rule --region "$AWS_REGION" --rule "$rule" --output json > "rule-1.2-targets-$rule.json"
+    echo "$rule" >> schedules-1.2-enabled.txt
+  fi
 done 3< rules-on-cluster.tmp
 while read -r rule; do
   aws events disable-rule --region "$AWS_REGION" --name "$rule"
@@ -1361,7 +1371,7 @@ rm -f rules-on-cluster.tmp targets.tmp schedules-on-cluster.tmp
 echo "Rules to enable again at the end:"; cat schedules-1.2-enabled.txt
 echo "Scheduler schedules to put back at the end:"; cat scheduler-1.2-enabled.txt
 if [ -s schedules-1.2-shared.txt ]; then
-  echo "These enabled rules also start tasks of other applications. Decide each one (below), then run this block again:" >&2
+  echo "These enabled rules also start tasks of other applications, or are in an enabled state this block does not put back. Decide each one (below), then run this block again:" >&2
   cat schedules-1.2-shared.txt >&2; exit 2
 fi
 )

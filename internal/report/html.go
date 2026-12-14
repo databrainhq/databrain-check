@@ -465,7 +465,7 @@ func shapeTable(c Check) *table {
 			if s.Registry != "" {
 				img = s.Registry + "/" + s.Image
 			}
-			t.Rows = append(t.Rows, []string{s.Platform + " " + s.Group, s.Name, img, s.Tag, countLabel(s.Platform, s.Name, s.Replicas)})
+			t.Rows = append(t.Rows, []string{s.Platform + " " + s.Group, s.Name, img, s.Tag, orDash(CountLabel(s.Platform, s.Name, s.Replicas))})
 		}
 		return t
 	case "platform.helm":
@@ -551,16 +551,23 @@ func bytesHuman(n int64) string {
 	return fmt.Sprintf("%.1f PiB", f)
 }
 
-// countLabel says what the service count is: Docker lists one row per running
+// CountLabel says what the service count is: Docker lists one row per running
 // container; Kubernetes and ECS give the desired count. Jobs, CronJobs and
-// DaemonSets have no replica count, so none is shown.
-func countLabel(platform, name string, n int) string {
+// DaemonSets have no replica count, so it is "".
+func CountLabel(platform, name string, n int) string {
 	switch {
 	case platform == "docker":
 		return strconv.Itoa(n) + " running"
 	case strings.HasPrefix(name, "cronjob/"), strings.HasPrefix(name, "job/"), strings.HasPrefix(name, "daemonset/"):
-		return "-"
+		return ""
 	default:
 		return strconv.Itoa(n) + " desired"
 	}
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
