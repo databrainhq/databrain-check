@@ -1,0 +1,332 @@
+// databrain-check reads a machine, a Databrain install or a data warehouse and
+// writes one report a person can read and choose to share. It only reads.
+package main
+
+import (
+	"bufio"
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/term"
+
+	"github.com/koushik-databrain/databrain-check/internal/checks"
+	"github.com/koushik-databrain/databrain-check/internal/db"
+	"github.com/koushik-databrain/databrain-check/internal/probe"
+	"github.com/koushik-databrain/databrain-check/internal/redact"
+	"github.com/koushik-databrain/databrain-check/internal/report"
+)
+
+// version is set at build time.
+var version = "dev"
+
+const usage = `databrain-check: read-only checks for Databrain
+
+Usage:
+  databrain-check install   [flags]   Can this machine (and database) run Databrain?
+  databrain-check upgrade   [flags]   Is this Databrain install ready for 2.0?
+  databrain-check prospect  [flags]   What does this warehouse look like to Databrain?
+  databrain-check version
+
+It only reads. It changes nothing and sends nothing. It writes report.html and
+report.json into a new folder; read them, then share report.json if you want to.
+
+Give a database without putting the password on the command line:
+  export DATABRAIN_CHECK_DB_URL='postgres://user:pass@host:5432/db'
+or leave it unset and the tool asks for it (input hidden).
+
+Database URLs:
+  ` + db.SupportedSchemes + `
+
+Run "databrain-check <mode> -h" for the flags of one mode.
+`
+
+type opts struct {
+	out, dbFlag, dbEnv, namespace, ecs, region, appURL, diskPath          string
+	noColor, jsonOut, showQueries, noCloud, noDocker, noKube, hide, askDB bool
+	maxTables                                                             int
+	timeout                                                               time.Duration
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Print(usage)
+		os.Exit(64)
+	}
+	mode := os.Args[1]
+	switch mode {
+	case "version", "--version", "-v":
+		fmt.Println("databrain-check", version)
+		return
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return
+	case "install", "upgrade", "prospect":
+	default:
+		fmt.Fprintf(os.Stderr, "unknown mode %q\n\n%s", mode, usage)
+		os.Exit(64)
+	}
+
+	o := opts{}
+	fs := flag.NewFlagSet(mode, flag.ExitOnError)
+	fs.StringVar(&o.out, "out", "", "folder for the report (default ./databrain-check-<mode>-<time>)")
+	fs.StringVar(&o.dbFlag, "db-url", "", "database URL (prefer the DATABRAIN_CHECK_DB_URL variable: flags show in the process list)")
+	fs.StringVar(&o.dbEnv, "db-url-env", "DATABRAIN_CHECK_DB_URL", "environment variable that holds the database URL")
+	fs.BoolVar(&o.askDB, "ask-db", mode == "prospect", "ask for the database URL when none is given")
+	fs.BoolVar(&o.noColor, "no-color", os.Getenv("NO_COLOR") != "", "plain terminal output")
+	fs.BoolVar(&o.jsonOut, "json", false, "also print report.json to stdout")
+	fs.BoolVar(&o.showQueries, "show-queries", false, "print every query this mode can run, then stop")
+	fs.DurationVar(&o.timeout, "timeout", 5*time.Minute, "stop after this long")
+	if mode != "prospect" {
+		fs.StringVar(&o.appURL, "app-url", "", "the address people open for Databrain (found from HOSTED_APP_URL when not given)")
+		fs.StringVar(&o.diskPath, "disk-path", defaultDisk(), "the disk to check for free space")
+		fs.BoolVar(&o.noCloud, "no-cloud-metadata", false, "do not ask the cloud metadata service for the instance type and region")
+		fs.BoolVar(&o.noDocker, "no-docker", false, "do not look at Docker")
+		fs.BoolVar(&o.noKube, "no-kubernetes", false, "do not look at Kubernetes")
+		fs.StringVar(&o.namespace, "namespace", "", "Kubernetes namespace (default: all you can read)")
+	}
+	if mode == "upgrade" {
+		fs.StringVar(&o.ecs, "ecs", "", `look at Amazon ECS through the aws CLI: a cluster name, or "all"`)
+		fs.StringVar(&o.region, "region", "", "AWS region for --ecs")
+	}
+	if mode == "prospect" {
+		fs.BoolVar(&o.hide, "hide-names", false, "replace schema and table names with short hashes in the report")
+		fs.IntVar(&o.maxTables, "max-tables", 2000, "most tables to read on BigQuery")
+	}
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: databrain-check %s [flags]\n\n", mode)
+		fs.PrintDefaults()
+	}
+	_ = fs.Parse(os.Args[2:])
+
+	if o.showQueries {
+		printQueries(mode)
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
+
+	r := report.New(mode, version)
+	dbURL := resolveDB(&o)
+	if o.dbFlag != "" {
+		fmt.Fprintln(os.Stderr, "note: --db-url shows in the process list. Next time use DATABRAIN_CHECK_DB_URL.")
+	}
+	fmt.Fprintf(os.Stderr, "databrain-check %s: %s (read only)...\n", version, mode)
+
+	switch mode {
+	case "install":
+		runInstall(ctx, r, o, dbURL)
+	case "upgrade":
+		runUpgrade(ctx, r, o, dbURL)
+	case "prospect":
+		if dbURL == "" {
+			fmt.Fprintln(os.Stderr, "prospect needs a warehouse URL: set DATABRAIN_CHECK_DB_URL or pass --db-url")
+			os.Exit(64)
+		}
+		runProspect(ctx, r, o, dbURL)
+	}
+	r.Finish()
+
+	dir := o.out
+	if dir == "" {
+		dir = fmt.Sprintf("databrain-check-%s-%s", mode, time.Now().Format("20060102-150405"))
+	}
+	jp, hp, err := r.WriteFiles(dir)
+	color := !o.noColor && term.IsTerminal(int(os.Stdout.Fd()))
+	r.PrintSummary(os.Stdout, color)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "could not write the report:", err)
+		os.Exit(70)
+	}
+	fmt.Printf("\nReport: %s\n        %s\nRead it first. Then send report.json to your Databrain contact if you want to.\n", abs(hp), abs(jp))
+	if o.jsonOut {
+		b, _ := os.ReadFile(jp)
+		os.Stdout.Write(b)
+	}
+	os.Exit(r.ExitCode())
+}
+
+func runInstall(ctx context.Context, r *report.Report, o opts, dbURL string) {
+	cloud := cloudOf(ctx, o)
+	where := r.Section("Where it runs")
+	checks.AddCloudCheck(where, cloud)
+	h := probe.ReadHost(ctx, o.diskPath)
+	probe.AddHostChecks(r.Section("Machine"), h, 40)
+	checks.AddToolChecks(ctx, r.Section("Container platform"), cloud)
+	svcs, facts := platform(ctx, o, r)
+	if len(svcs) > 0 {
+		r.Section("Container platform").Add(report.Check{ID: "platform.existing", Title: "Databrain already runs here", Status: report.Info,
+			Detail: fmt.Sprintf("%d services found", len(svcs)), Fix: "To check it for 2.0, run: databrain-check upgrade", Data: facts})
+	}
+	net := r.Section("Network")
+	probe.CheckTargets(ctx, net, probe.UpgradeTargets)
+	if o.appURL != "" {
+		probe.CheckAppURL(ctx, net, o.appURL)
+	}
+	if dbURL != "" {
+		withDB(ctx, r, dbURL, func(c *db.Conn) { checks.AddInstallDBChecks(ctx, r.Section("App database"), c) })
+	} else {
+		r.Section("App database").Add(report.Check{ID: "db.skipped", Title: "App database", Status: report.Skip,
+			Detail: "no database given", Fix: "Set DATABRAIN_CHECK_DB_URL to an empty Postgres or CockroachDB database to check it too."})
+	}
+}
+
+func runUpgrade(ctx context.Context, r *report.Report, o opts, dbURL string) {
+	cloud := cloudOf(ctx, o)
+	checks.AddCloudCheck(r.Section("Where it runs"), cloud)
+	h := probe.ReadHost(ctx, o.diskPath)
+	probe.AddHostChecks(r.Section("Machine"), h, 30)
+	svcs, facts := platform(ctx, o, r)
+	if o.ecs != "" {
+		es, err := probe.ECS(ctx, o.ecs, o.region)
+		if err != nil {
+			r.Section("Databrain install").Add(report.Check{ID: "platform.ecs", Title: "Amazon ECS", Status: report.Skip, Detail: err.Error(),
+				Fix: "The aws CLI needs read access: ecs:ListClusters, ecs:ListServices, ecs:DescribeServices, ecs:DescribeTaskDefinition."})
+		}
+		svcs = append(svcs, es...)
+	}
+	checks.AddPlatformChecks(r.Section("Databrain install"), svcs, facts)
+	net := r.Section("Network")
+	probe.CheckTargets(ctx, net, probe.UpgradeTargets)
+	app := o.appURL
+	if app == "" {
+		app = checks.AppURLFrom(svcs)
+	}
+	if app != "" {
+		probe.CheckAppURL(ctx, net, app)
+	}
+	if dbURL == "" {
+		r.Section("App database").Add(report.Check{ID: "db.skipped", Title: "App database", Status: report.Skip, Detail: "no database given",
+			Fix: "Set DATABRAIN_CHECK_DB_URL to the Databrain app database (a read-only login is enough) and run again."})
+		return
+	}
+	withDB(ctx, r, dbURL, func(c *db.Conn) { checks.AddUpgradeDBChecks(ctx, r.Section("App database"), c) })
+}
+
+func runProspect(ctx context.Context, r *report.Report, o opts, dbURL string) {
+	r.Options["hideNames"] = fmt.Sprint(o.hide)
+	withDB(ctx, r, dbURL, func(c *db.Conn) {
+		checks.AddProspectChecks(ctx, r.Section("Connection"), r.Section("Data shape"), c, redact.Namer{Hide: o.hide}, o.maxTables)
+	})
+}
+
+func withDB(ctx context.Context, r *report.Report, dbURL string, fn func(*db.Conn)) {
+	c, err := db.Open(ctx, dbURL)
+	if err != nil {
+		r.Section("Connection").Add(report.Check{ID: "db.connect", Title: "Connect", Status: report.Fail, Detail: scrub(err.Error(), dbURL),
+			Fix: "Check the address, port, login and that this machine is allowed to connect (firewall, allowlist, VPN)."})
+		return
+	}
+	defer c.Close()
+	if r.Options["hideNames"] != "true" {
+		r.Options["database"] = c.Display
+	}
+	fn(c)
+}
+
+// scrub removes the raw URL (and its password) from driver errors.
+func scrub(msg, raw string) string {
+	if raw != "" {
+		msg = strings.ReplaceAll(msg, raw, redact.URL(raw))
+	}
+	return msg
+}
+
+func platform(ctx context.Context, o opts, r *report.Report) ([]probe.Service, map[string]string) {
+	var svcs []probe.Service
+	facts := map[string]string{}
+	if !o.noDocker {
+		s, info, err := probe.Docker(ctx)
+		if err == nil {
+			facts["docker"] = info
+			svcs = append(svcs, s...)
+		}
+	}
+	if !o.noKube {
+		s, f, err := probe.Kubernetes(ctx, o.namespace)
+		for k, v := range f {
+			facts["kubernetes "+k] = v
+		}
+		if err == nil {
+			svcs = append(svcs, s...)
+		} else if f["context"] != "" {
+			r.Section("Databrain install").Add(report.Check{ID: "platform.kubernetes", Title: "Kubernetes", Status: report.Skip, Detail: err.Error(),
+				Fix: "kubectl needs get/list on deployments, statefulsets, daemonsets, jobs and cronjobs. Use --namespace to look at one namespace."})
+		}
+	}
+	return svcs, facts
+}
+
+func cloudOf(ctx context.Context, o opts) probe.Cloud {
+	if o.noCloud {
+		return probe.Cloud{Provider: "not checked (--no-cloud-metadata)"}
+	}
+	return probe.DetectCloud(ctx)
+}
+
+func resolveDB(o *opts) string {
+	if o.dbFlag != "" {
+		return o.dbFlag
+	}
+	if v := os.Getenv(o.dbEnv); v != "" {
+		return v
+	}
+	if !o.askDB || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return ""
+	}
+	fmt.Fprint(os.Stderr, "Database URL (input hidden, Enter to skip): ")
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		return strings.TrimSpace(line)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func printQueries(mode string) {
+	var q map[string]string
+	switch mode {
+	case "upgrade":
+		q = checks.UpgradeQueries()
+	case "install":
+		q = map[string]string{"version": checks.QVersion, "vector (Postgres)": checks.QVector, "read committed (CockroachDB)": checks.QReadCommitted,
+			"login can create (Postgres)": checks.QCanCreatePG, "empty database": `SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'`}
+	case "prospect":
+		q = checks.ProspectQueries()
+	}
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	w := io.Writer(os.Stdout)
+	fmt.Fprintf(w, "Every query %q can run. All of them only read.\n", mode)
+	for _, k := range keys {
+		fmt.Fprintf(w, "\n-- %s\n%s;\n", k, strings.TrimSpace(q[k]))
+	}
+}
+
+func defaultDisk() string {
+	if wd, err := os.Getwd(); err == nil {
+		return wd
+	}
+	return string(filepath.Separator)
+}
+
+func abs(p string) string {
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
+}
