@@ -112,7 +112,8 @@ func Decide(r *Report) Verdict {
 			why = append(why, manyInstalls(installs, r.Options["database"], db))
 			next = append(next, "Run the check once per install, with that install's app database in DATABRAIN_CHECK_DB_URL.")
 		}
-		w, nx := db.missing("most upgrade checks need it")
+		w, nx := db.missing("most upgrade checks need it",
+			"Run the check again with DATABRAIN_CHECK_DB_URL set to the app database (a read-only login is enough).")
 		why = append(why, w...)
 		if len(installs) <= 1 || !db.noURL { // with many installs, the line above already says which URL to set
 			next = append(next, nx...)
@@ -148,7 +149,8 @@ func Decide(r *Report) Verdict {
 			v.Line = "Every check for the 2.0.0 upgrade passed."
 		}
 	default: // install
-		why, next := db.missing("a new install needs it")
+		why, next := db.missing("a new install needs it",
+			"Run the check again with DATABRAIN_CHECK_DB_URL set to the empty database Databrain will use, with the login Databrain will use.")
 		switch {
 		case len(fails) > 0:
 			v.Level, v.Title = Blocked, "Not ready"
@@ -177,12 +179,12 @@ type dbState struct {
 }
 
 // missing says what is missing from the database checks, and what to do next.
-// need is why the checks matter, for the "not checked" case.
-func (d dbState) missing(need string) (why, next []string) {
+// need is why the checks matter, and setURL the step, for the "no URL" case.
+func (d dbState) missing(need, setURL string) (why, next []string) {
 	switch {
 	case d.noURL:
 		why = append(why, "the app database was not checked, and "+need)
-		next = append(next, "Run the check again with DATABRAIN_CHECK_DB_URL set to the app database (a read-only login is enough).")
+		next = append(next, setURL)
 	case !d.ran:
 		why = append(why, "the app database checks did not run")
 		next = append(next, "Read the App database and Connect sections, fix what they say, then run the check again.")
@@ -262,10 +264,12 @@ func manyInstalls(ins []install, checked string, db dbState) string {
 			}
 		}
 	}
-	if len(covered) == 0 {
+	// Only one match proves anything: a short host name such as "db" can reach a
+	// different server from each namespace or Compose project.
+	if len(covered) != 1 {
 		return head + " but read one app database, and could not tell which install uses it, so none of them is fully checked"
 	}
-	return head + " but read one app database, the one Hasura uses in " + strings.Join(covered, " and ") +
+	return head + " but read one app database, the one Hasura uses in " + covered[0] +
 		": the other installs are not fully checked"
 }
 

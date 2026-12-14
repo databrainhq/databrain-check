@@ -84,3 +84,23 @@ func TestDecide(t *testing.T) {
 		})
 	}
 }
+
+// Two installs whose Hasura both name the host "db" may reach two different
+// servers, so a match on both proves neither was checked.
+func TestDecideSameHostInTwoInstalls(t *testing.T) {
+	hasura := func(group string) map[string]any {
+		return map[string]any{"platform": "kubernetes", "group": group, "component": "hasura", "kind": "deployment",
+			"envValues": map[string]string{"HASURA_GRAPHQL_DATABASE_URL": "postgres://u@db:5432/databrain"}}
+	}
+	r := New("upgrade", "test")
+	r.Options["database"] = "postgres://u@db:5432/databrain"
+	s := r.Section("S")
+	s.Add(Check{ID: "platform.found", Status: Info, Data: []map[string]any{hasura("analytics"), hasura("bi")}})
+	s.Add(Check{ID: "platform.version", Status: Pass, Detail: "1.2.47: can upgrade to 2.0 directly"})
+	s.Add(Check{ID: "db.version", Status: Pass, Detail: "PostgreSQL 16"})
+	r.Finish()
+	v := Decide(r)
+	if v.Level != Partial || !strings.Contains(v.Line, "none of them is fully checked") {
+		t.Fatalf("got %s %q, want Partial and none fully checked", v.Level, v.Line)
+	}
+}

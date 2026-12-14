@@ -158,13 +158,17 @@ func AddPlatformChecks(s *report.Section, svcs []probe.Service, facts map[string
 		versions = append(versions, t)
 	}
 	sort.Strings(versions)
-	switch {
-	case len(versions) > 1 && AllOn2(svcs):
+	switch on2 := servingTags(svcs); {
+	case AllOn2(svcs) && len(on2) > 1:
 		// Already on 2.x, with different patch tags: there is no 2.0.0 upgrade to
-		// do, but the tags should still match.
-		s.Add(report.Check{ID: "platform.version", Title: "Databrain version", Status: report.Pass, Detail: strings.Join(versions, ", ") + ": already on 2.x"})
-		s.Add(report.Check{ID: "platform.tags", Title: "Databrain tags", Status: report.Warn, Detail: "services run different 2.x tags: " + strings.Join(versions, ", "),
+		// do, but the tags should still match. Only the workloads On2 counts are
+		// named, so a finished 1.2.x Job is not a "different tag".
+		s.Add(report.Check{ID: "platform.version", Title: "Databrain version", Status: report.Pass, Detail: strings.Join(on2, ", ") + ": already on 2.x"})
+		s.Add(report.Check{ID: "platform.tags", Title: "Databrain tags", Status: report.Warn, Detail: "services run different 2.x tags: " + strings.Join(on2, ", "),
 			Fix: "Move every Databrain service to the same 2.x tag."})
+	case AllOn2(svcs):
+		v, _ := ParseVer(on2[0])
+		s.Add(report.Check{ID: "platform.version", Title: "Databrain version", Status: report.Pass, Detail: v.String() + ": already on 2.x"})
 	case len(versions) > 1:
 		s.Add(report.Check{ID: "platform.version", Title: "Databrain version", Status: report.Warn, Detail: "services run different tags: " + strings.Join(versions, ", "),
 			Fix: "Move every Databrain service to the same tag before the upgrade."})
@@ -222,6 +226,21 @@ func On2(svcs []probe.Service) bool {
 		n++
 	}
 	return n > 0
+}
+
+// servingTags lists the tags of the workloads On2 counts, sorted.
+func servingTags(svcs []probe.Service) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range svcs {
+		if s.Component == "other" || s.Init || s.Kind == "job" || seen[s.Tag] {
+			continue
+		}
+		seen[s.Tag] = true
+		out = append(out, s.Tag)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // AllOn2 is On2 for every install (platform and group) in svcs.
