@@ -84,6 +84,8 @@ Exit code: `0` all passed, `1` warnings, `2` at least one blocker.
 - The database for Databrain's own data: Postgres 14 or newer, or CockroachDB v25.2, v25.4, v26.2 or v26.4;
   the `vector` extension; the right to create tables; whether a connection pooler sits in front.
 - Network: whether the server can reach the Databrain image registry and update hosts.
+  `--no-network` makes no call to the internet: it skips these hosts and the cloud metadata service. The tool
+  then connects only to your database and to your own app address (`--app-url` or `HOSTED_APP_URL`).
 
 ### `upgrade`
 

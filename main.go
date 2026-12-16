@@ -53,10 +53,10 @@ Run "databrain-check <mode> -h" for the flags of one mode.
 `
 
 type opts struct {
-	out, dbFlag, dbEnv, namespace, ecs, region, appURL, diskPath          string
-	noColor, jsonOut, showQueries, noCloud, noDocker, noKube, hide, askDB bool
-	maxTables                                                             int
-	timeout                                                               time.Duration
+	out, dbFlag, dbEnv, namespace, ecs, region, appURL, diskPath                     string
+	noColor, jsonOut, showQueries, noCloud, noNetwork, noDocker, noKube, hide, askDB bool
+	maxTables                                                                        int
+	timeout                                                                          time.Duration
 }
 
 func main() {
@@ -104,6 +104,7 @@ func main() {
 		fs.StringVar(&o.appURL, "app-url", "", "the address people open for Databrain (found from HOSTED_APP_URL when not given)")
 		fs.StringVar(&o.diskPath, "disk-path", defaultDisk(), "the disk to check for free space")
 		fs.BoolVar(&o.noCloud, "no-cloud-metadata", false, "do not ask the cloud metadata service for the instance type and region")
+		fs.BoolVar(&o.noNetwork, "no-network", false, "make no call to the internet: skip the registry, licence and CDN checks and the cloud metadata service (your own app URL is still checked)")
 		fs.BoolVar(&o.noDocker, "no-docker", false, "do not look at Docker")
 		fs.BoolVar(&o.noKube, "no-kubernetes", false, "do not look at Kubernetes")
 		fs.StringVar(&o.namespace, "namespace", "", "Kubernetes namespace (default: all you can read)")
@@ -193,7 +194,7 @@ func runInstall(ctx context.Context, r *report.Report, o opts, dbURL string) {
 			Detail: fmt.Sprintf("%d services found", len(svcs)), Fix: "To check it for 2.0, run: databrain-check upgrade", Data: facts})
 	}
 	net := r.Section("Network")
-	probe.CheckTargets(ctx, net, probe.UpgradeTargets)
+	checkInternet(ctx, net, o)
 	if o.appURL != "" {
 		probe.CheckAppURL(ctx, net, o.appURL)
 	}
@@ -222,7 +223,7 @@ func runUpgrade(ctx context.Context, r *report.Report, o opts, dbURL string) {
 	checks.AddPlatformChecks(r.Section("Databrain install"), svcs, facts)
 	addHelm(ctx, r.Section("Databrain install"), svcs)
 	net := r.Section("Network")
-	probe.CheckTargets(ctx, net, probe.UpgradeTargets)
+	checkInternet(ctx, net, o)
 	app := o.appURL
 	if app == "" {
 		app = checks.AppURLFrom(svcs)
@@ -341,7 +342,22 @@ func writeRunbook(reportPath, out string) (string, error) {
 	return out, os.WriteFile(out, []byte(md), 0o600)
 }
 
+// checkInternet checks the public hosts a self-hosted install may use, unless
+// --no-network asks for no call to the internet at all.
+func checkInternet(ctx context.Context, s *report.Section, o opts) {
+	if o.noNetwork {
+		s.Add(report.Check{ID: "net.skipped", Title: "Internet hosts", Status: report.Skip,
+			Detail: "not checked (--no-network): no call was made to public.ecr.aws, licence.usedatabrain.com or cdn.usedatabrain.com",
+			Fix:    "None needed if you copy the images to your own registry and upload licence files by hand."})
+		return
+	}
+	probe.CheckTargets(ctx, s, probe.UpgradeTargets)
+}
+
 func cloudOf(ctx context.Context, o opts) probe.Cloud {
+	if o.noNetwork {
+		return probe.Cloud{Provider: "not checked (--no-network)"}
+	}
 	if o.noCloud {
 		return probe.Cloud{Provider: "not checked (--no-cloud-metadata)"}
 	}
