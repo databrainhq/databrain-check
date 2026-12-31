@@ -42,11 +42,29 @@ var QNotNullColumns = func() string {
 	for _, c := range NotNullColumns {
 		pairs = append(pairs, fmt.Sprintf("('%s', '%s')", c[0], c[1]))
 	}
-	return `SELECT table_name, column_name, is_nullable, coalesce(column_default, '')
-FROM information_schema.columns
-WHERE table_schema = 'public' AND (table_name, column_name) IN (` + strings.Join(pairs, ", ") + `)
-ORDER BY table_name, column_name`
+	return `SELECT c.relname::TEXT, a.attname::TEXT,
+  CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END,
+  CASE WHEN a.atthasdef THEN 'yes' ELSE '' END
+FROM pg_catalog.pg_attribute AS a
+JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+  AND (c.relname::TEXT, a.attname::TEXT) IN (` + strings.Join(pairs, ", ") + `)
+ORDER BY 1, 2`
 }()
+
+const QClientTypeFallThrough = `SELECT
+  (SELECT count(*) FROM public.organizations AS o
+    WHERE o."clientColumnType" IS NULL AND EXISTS (
+      SELECT 1 FROM public.datamarts AS d
+      JOIN public."datamartOrganizations" AS dorg ON dorg."datamartId" = d.id
+      WHERE d."datasourceId" = o."companyIntegrationId" AND dorg."clientColumnType" = 'NUMBER')) AS fall_through,
+  (SELECT count(*) FROM public."datamartOrganizations"
+    WHERE "clientColumnType" IS NULL AND "tenancyLevel" = 'TABLE') AS table_level_null,
+  (SELECT count(*) FROM public.organizations AS w
+    JOIN public."companyWorkspaces" AS cw ON cw.id = w."workspaceId"
+    JOIN public.organizations AS d ON d."companyIntegrationId" = cw."companyIntegrationId"
+    WHERE w."clientColumnType" IS NULL AND d."clientColumnType" = 'NUMBER') AS workspace_fall_through`
 
 type EmptyColumn struct {
 	Name       string
@@ -58,40 +76,57 @@ func countNullSQL(table, column string) string {
 	return fmt.Sprintf(`SELECT count(*) FROM public."%s" WHERE "%s" IS NULL`, table, column)
 }
 
-func JudgeEmptyDefaults(cols []EmptyColumn) (report.Check, report.Check) {
-	var empty, noDefault []string
+func JudgeDefaults(cols []EmptyColumn) report.Check {
+	var noDefault []string
+	for _, c := range cols {
+		if !c.HasDefault {
+			noDefault = append(noDefault, c.Name)
+		}
+	}
+	sort.Strings(noDefault)
+	if len(noDefault) == 0 {
+		return report.Check{Status: report.Pass, Detail: "all present"}
+	}
+	return report.Check{Status: report.Warn,
+		Detail: fmt.Sprintf("%d columns have no default: %s", len(noDefault), strings.Join(noDefault, ", ")),
+		Fix:    "The upgrade adds the default. Send this report to Databrain support before the upgrade, so we can check how the column lost it."}
+}
+
+func JudgeEmptyValues(cols []EmptyColumn) report.Check {
+	var empty []string
 	var rows int64
 	for _, c := range cols {
 		if c.NullRows > 0 {
 			empty = append(empty, fmt.Sprintf("%s (%d)", c.Name, c.NullRows))
 			rows += c.NullRows
 		}
-		if !c.HasDefault {
-			noDefault = append(noDefault, c.Name)
-		}
 	}
 	sort.Strings(empty)
-	sort.Strings(noDefault)
-	emptyCheck := report.Check{Status: report.Pass, Detail: "none"}
-	if len(empty) > 0 {
-		emptyCheck = report.Check{Status: report.Info,
-			Detail: fmt.Sprintf("%d empty values in %d columns: %s", rows, len(empty), strings.Join(empty, ", ")),
-			Fix:    "Nothing to do. The upgrade sets each empty value to the column default, then stops new empty values. Hidden tables and columns stay hidden."}
+	if len(empty) == 0 {
+		return report.Check{Status: report.Pass, Detail: "none"}
 	}
-	defaultCheck := report.Check{Status: report.Pass, Detail: "all present"}
-	if len(noDefault) > 0 {
-		defaultCheck = report.Check{Status: report.Warn,
-			Detail: fmt.Sprintf("%d columns have no default: %s", len(noDefault), strings.Join(noDefault, ", ")),
-			Fix:    "The upgrade adds the default. Send this report to Databrain support before the upgrade, so we can check how the column lost it."}
+	return report.Check{Status: report.Info,
+		Detail: fmt.Sprintf("%d empty values in %d columns: %s", rows, len(empty), strings.Join(empty, ", ")),
+		Fix:    "Nothing to do. The upgrade sets each empty value to the column default (conversationMemory.isActive to false, because readers skip those rows today), then stops new empty values. Hidden tables and columns stay hidden."}
+}
+
+func JudgeClientTypeFallThrough(counts []string) report.Check {
+	names := []string{"fall_through", "table_level_null", "workspace_fall_through"}
+	var found []string
+	for i, v := range counts {
+		if i < len(names) && v != "0" && v != "" {
+			found = append(found, names[i]+" "+v)
+		}
 	}
-	return emptyCheck, defaultCheck
+	if len(found) == 0 {
+		return report.Check{Status: report.Pass, Detail: "none"}
+	}
+	return report.Check{Status: report.Warn, Detail: strings.Join(found, ", "),
+		Fix: "An empty client column type that reads NUMBER today through another row reads STRING after the upgrade, so a numeric client id would go out as text. Send this report to Databrain support before the upgrade."}
 }
 
 func emptyDefaults(ctx context.Context, s *report.Section, q db.Querier) {
-	const idEmpty, titleEmpty = "db.empty_values", "Empty values in columns with a default"
-	const idDefault, titleDefault = "db.missing_defaults", "Defaults of those columns"
 	var cols []EmptyColumn
-	var failed string
 	read := false
 	rows(ctx, s, q, "db.not_null_columns", "Columns the upgrade makes NOT NULL", QNotNullColumns, func(r [][]string) report.Check {
 		read = true
@@ -106,27 +141,37 @@ func emptyDefaults(ctx context.Context, s *report.Section, q db.Querier) {
 	if !read {
 		return
 	}
+	d := JudgeDefaults(cols)
+	d.ID, d.Title = "db.missing_defaults", "Defaults of those columns"
+	s.Add(d)
+	failed := ""
 	for i, c := range cols {
 		parts := strings.SplitN(c.Name, ".", 2)
 		r, err := countRows(ctx, q, countNullSQL(parts[0], parts[1]))
 		if err != nil {
-			failed = err.Error()
+			failed = c.Name + ": " + err.Error()
 			break
 		}
 		cols[i].NullRows = r
 	}
+	const idEmpty, titleEmpty = "db.empty_values", "Empty values in columns with a default"
 	if failed != "" {
 		if len(failed) > 200 {
 			failed = failed[:200]
 		}
-		s.Add(report.Check{ID: idEmpty, Title: titleEmpty, Status: report.Skip, Detail: "could not count: " + failed})
-		return
+		s.Add(report.Check{ID: idEmpty, Title: titleEmpty, Status: report.Skip, Detail: "could not count: " + failed,
+			Fix: "The login must read these tables. Run the check again with a login that can read them."})
+	} else {
+		e := JudgeEmptyValues(cols)
+		e.ID, e.Title = idEmpty, titleEmpty
+		s.Add(e)
 	}
-	e, d := JudgeEmptyDefaults(cols)
-	e.ID, e.Title = idEmpty, titleEmpty
-	d.ID, d.Title = idDefault, titleDefault
-	s.Add(e)
-	s.Add(d)
+	rows(ctx, s, q, "db.client_type_fall_through", "Client column types read through another row", QClientTypeFallThrough, func(r [][]string) report.Check {
+		if len(r) == 0 {
+			return report.Check{Status: report.Skip, Detail: "no result"}
+		}
+		return JudgeClientTypeFallThrough(r[0])
+	})
 }
 
 func countRows(ctx context.Context, q db.Querier, sqlText string) (int64, error) {

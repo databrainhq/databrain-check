@@ -8,22 +8,34 @@ import (
 )
 
 func TestJudgeEmptyDefaults(t *testing.T) {
-	e, d := JudgeEmptyDefaults(nil)
-	if e.Status != report.Pass || d.Status != report.Pass {
-		t.Fatalf("upgraded install: got %s and %s, want PASS and PASS", e.Status, d.Status)
+	if c := JudgeEmptyValues(nil); c.Status != report.Pass {
+		t.Fatalf("upgraded install: empty values %s, want PASS", c.Status)
 	}
-
-	e, d = JudgeEmptyDefaults([]EmptyColumn{
+	if c := JudgeDefaults(nil); c.Status != report.Pass {
+		t.Fatalf("upgraded install: defaults %s, want PASS", c.Status)
+	}
+	cols := []EmptyColumn{
 		{Name: "datamartTables.isHide", HasDefault: true, NullRows: 13},
 		{Name: "externalDashboards.metadata", HasDefault: true, NullRows: 2},
 		{Name: "companyWorkspaces.creatorMode", HasDefault: false, NullRows: 0},
-	})
-	if e.Status != report.Info || !strings.Contains(e.Detail, "15 empty values in 2 columns") ||
-		!strings.Contains(e.Detail, "datamartTables.isHide (13)") {
-		t.Fatalf("empty values: got %s %q", e.Status, e.Detail)
 	}
-	if d.Status != report.Warn || !strings.Contains(d.Detail, "companyWorkspaces.creatorMode") {
+	e := JudgeEmptyValues(cols)
+	if e.Status != report.Info || !strings.Contains(e.Detail, "15 empty values in 2 columns") ||
+		!strings.Contains(e.Detail, "datamartTables.isHide (13)") || !strings.Contains(e.Fix, "isActive to false") {
+		t.Fatalf("empty values: got %s %q %q", e.Status, e.Detail, e.Fix)
+	}
+	if d := JudgeDefaults(cols); d.Status != report.Warn || !strings.Contains(d.Detail, "companyWorkspaces.creatorMode") {
 		t.Fatalf("missing default: got %s %q", d.Status, d.Detail)
+	}
+}
+
+func TestJudgeClientTypeFallThrough(t *testing.T) {
+	if c := JudgeClientTypeFallThrough([]string{"0", "0", "0"}); c.Status != report.Pass {
+		t.Fatalf("no fall-through: got %s, want PASS", c.Status)
+	}
+	c := JudgeClientTypeFallThrough([]string{"1", "0", "2"})
+	if c.Status != report.Warn || c.Detail != "fall_through 1, workspace_fall_through 2" {
+		t.Fatalf("fall-through: got %s %q", c.Status, c.Detail)
 	}
 }
 

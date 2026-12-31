@@ -97,7 +97,8 @@ Everything in `install`, plus:
   column order on CockroachDB, the CockroachDB `read_committed` setting, copied client dashboards.
 - Empty values and missing defaults in the 23 columns the upgrade makes NOT NULL (for example
   `datamartTables.isHide` or `externalDashboards.metadata`). The upgrade sets each empty value to the default;
-  the report shows how many rows it changes.
+  the report shows how many rows it changes (`conversationMemory.isActive` becomes `false`). It warns when an empty
+  client column type reads `NUMBER` today through another row, because it reads `STRING` after the upgrade.
 - The migration version, object counts and database size, so we can plan the window with you.
 
 It then writes `runbook.md`: the 2.0 upgrade steps for the platform it found (Docker Compose, Kubernetes with

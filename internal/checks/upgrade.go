@@ -84,8 +84,10 @@ func UpgradeQueries() map[string]string {
 		"duplicate API token names": QDupTokens, "report and revision column order (CockroachDB)": QColumnOrder,
 		"copied client dashboards": QCopiedDashboards, "Hasura migration version": QMigrations,
 		"object counts": QCounts, "open sessions (Postgres)": QSessionsPG, "database size (Postgres)": QSizePG,
-		"login can write (Postgres)": QCanWritePG,
-		"columns the upgrade makes NOT NULL": QNotNullColumns,
+		"login can write (Postgres)":                   QCanWritePG,
+		"columns the upgrade makes NOT NULL":           QNotNullColumns,
+		"empty values, counted per column":             countNullSQL("<table>", "<column>"),
+		"client column types read through another row": QClientTypeFallThrough,
 	}
 }
 
