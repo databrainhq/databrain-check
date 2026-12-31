@@ -85,6 +85,7 @@ func UpgradeQueries() map[string]string {
 		"copied client dashboards": QCopiedDashboards, "Hasura migration version": QMigrations,
 		"object counts": QCounts, "open sessions (Postgres)": QSessionsPG, "database size (Postgres)": QSizePG,
 		"login can write (Postgres)": QCanWritePG,
+		"columns the upgrade makes NOT NULL": QNotNullColumns,
 	}
 }
 
@@ -327,6 +328,7 @@ func AddUpgradeDBChecks(ctx context.Context, s *report.Section, c *db.Conn) {
 			return report.Check{Status: report.Warn, Detail: fmt.Sprintf("%d charts compare client_id to a different client", len(r)), Data: r,
 				Fix: "Keep the current settings and charts. Send this report to Databrain support before upgrading."}
 		}, `isClientScopeEnabled`, strings.Replace(copied, `d."isClientScopeEnabled" IS TRUE`, `d."createdBy" = d."defaultClientId"`, 1))
+		emptyDefaults(ctx, s, q)
 		rows(ctx, s, q, "db.migrations", "Hasura migration version", QMigrations, func(r [][]string) report.Check {
 			if len(r) == 0 {
 				return report.Check{Status: report.Info, Detail: "no row"}
